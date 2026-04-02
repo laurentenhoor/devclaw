@@ -46,11 +46,12 @@ type ServiceContext = {
 
 export function registerHeartbeatService(api: OpenClawPluginApi, pluginCtx: PluginContext) {
   let intervalId: ReturnType<typeof setInterval> | null = null;
+  let startupTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
   api.registerService({
     id: "devclaw-heartbeat",
 
-    start: async (svcCtx: ServiceContext) => {
+    start: async (svcCtx: ServiceContext & { abortSignal?: AbortSignal }) => {
       const { intervalSeconds } = HEARTBEAT_DEFAULTS;
 
       // Config + agent discovery happen per-tick so the heartbeat automatically
@@ -63,10 +64,36 @@ export function registerHeartbeatService(api: OpenClawPluginApi, pluginCtx: Plug
       // Run an immediate tick shortly after startup so queued work is picked up
       // right away instead of waiting for the full interval (up to 60s).
       // The 2s delay lets the plugin and providers fully initialize first.
-      setTimeout(() => runHeartbeatTick(pluginCtx, svcCtx.logger), 2_000);
+      startupTimeoutId = setTimeout(() => {
+        startupTimeoutId = null;
+        runHeartbeatTick(pluginCtx, svcCtx.logger);
+      }, 2_000);
+
+      // Keep the promise pending until the service is stopped.
+      // Without this, OpenClaw's service lifecycle treats a resolved start()
+      // promise as "service exited" and marks it stopped immediately.
+      // See: openclaw/openclaw#20502, openclaw/openclaw#19854
+      if (svcCtx.abortSignal) {
+        await new Promise<void>((resolve) => {
+          if (svcCtx.abortSignal!.aborted) { resolve(); return; }
+          svcCtx.abortSignal!.addEventListener("abort", () => resolve(), { once: true });
+        });
+      } else {
+        // Fallback: if no abortSignal, keep alive until stop() clears the interval.
+        // Poll rather than hang forever.
+        await new Promise<void>((resolve) => {
+          const check = setInterval(() => {
+            if (!intervalId) { clearInterval(check); resolve(); }
+          }, 1_000);
+        });
+      }
     },
 
     stop: async (svcCtx) => {
+      if (startupTimeoutId) {
+        clearTimeout(startupTimeoutId);
+        startupTimeoutId = null;
+      }
       if (intervalId) {
         clearInterval(intervalId);
         intervalId = null;
