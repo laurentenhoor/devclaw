@@ -50,6 +50,7 @@ import {
 } from "../../workflow/index.js";
 import { isSessionAlive, type SessionLookup } from "../gateway-sessions.js";
 import { sendToAgent } from "../../dispatch/session.js";
+import { isCliAgentActive } from "../../dispatch/cli-agent.js";
 import type { RunCommand } from "../../context.js";
 
 // Re-export for consumers that import from health.ts
@@ -325,7 +326,9 @@ export async function checkWorkerHealth(opts: {
       }
 
       // Case 1: Active with correct label but session is dead/missing
-      if (slot.active && sessionKey && sessions && !withinGracePeriod && !isSessionAlive(sessionKey, sessions)) {
+      // Skip for CLI agent workers — they don't use gateway sessions.
+      const isCliWorker = isCliAgentActive(projectSlug, role, level, slotIndex);
+      if (slot.active && sessionKey && sessions && !withinGracePeriod && !isCliWorker && !isSessionAlive(sessionKey, sessions)) {
         const fix: HealthFix = {
           issue: {
             type: "session_dead",
@@ -378,7 +381,8 @@ export async function checkWorkerHealth(opts: {
       }
 
       // Case 1c: Active with correct label but session hit context limit (abortedLastRun)
-      if (slot.active && sessionKey && sessions && isSessionAlive(sessionKey, sessions)) {
+      // Only applies to gateway sessions — CLI agents manage their own context.
+      if (slot.active && sessionKey && sessions && !isCliWorker && isSessionAlive(sessionKey, sessions)) {
         const session = sessions.get(sessionKey);
         if (session?.abortedLastRun) {
           const fix: HealthFix = {
@@ -420,7 +424,8 @@ export async function checkWorkerHealth(opts: {
       }
 
       // Case: Active with alive session but no recent activity (stalled)
-      if (slot.active && sessionKey && sessions && !withinGracePeriod && isSessionAlive(sessionKey, sessions)) {
+      // Only applies to gateway sessions — CLI agents don't expose idle time.
+      if (slot.active && sessionKey && sessions && !withinGracePeriod && !isCliWorker && isSessionAlive(sessionKey, sessions)) {
         const session = sessions.get(sessionKey)!;
         const stallThresholdMs = (opts.stallTimeoutMinutes ?? 15) * 60_000;
         const sessionIdleMs = Date.now() - (session.updatedAt || 0);
@@ -489,7 +494,8 @@ export async function checkWorkerHealth(opts: {
       }
 
       // Case 3: Active with correct label and alive session — check for staleness
-      if (slot.active && slot.startTime && sessionKey && sessions && isSessionAlive(sessionKey, sessions)) {
+      // For CLI workers, use time-based staleness only (no gateway session to query).
+      if (slot.active && slot.startTime && sessionKey && !isCliWorker && sessions && isSessionAlive(sessionKey, sessions)) {
         const hours = (Date.now() - new Date(slot.startTime).getTime()) / 3_600_000;
         if (hours > staleWorkerHours) {
           const fix: HealthFix = {
