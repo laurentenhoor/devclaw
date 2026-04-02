@@ -25,6 +25,7 @@ import { slotName } from "../names.js";
 
 import { buildTaskMessage, buildConflictFixMessage, buildAnnouncement, formatSessionLabel } from "./message-builder.js";
 import { ensureSessionFireAndForget, sendToAgent, shouldClearSession } from "./session.js";
+import { spawnCliAgent, CLI_AGENT_DEFAULTS, type CliAgentConfig } from "./cli-agent.js";
 import { acknowledgeComments, EYES_EMOJI } from "./acknowledge.js";
 
 export type DispatchOpts = {
@@ -132,7 +133,7 @@ export async function dispatchTask(
   // Compute session key deterministically (avoids waiting for gateway)
   // Slot name provides both collision prevention and human-readable identity
   const botName = slotName(project.name, role, level, slotIndex);
-  const sessionKey = `agent:${agentId ?? "unknown"}:subagent:${project.name}-${role}-${level}-${botName.toLowerCase()}`;
+  let sessionKey = `agent:${agentId ?? "unknown"}:subagent:${project.name}-${role}-${level}-${botName.toLowerCase()}`;
 
   // Clear stale session key if it doesn't match the current deterministic key
   // (handles migration from old numeric format like ...-0 to name-based ...-Cordelia)
@@ -280,21 +281,45 @@ export async function dispatchTask(
     }).catch(() => {});
   });
 
-  // Step 3: Ensure session exists (fire-and-forget — don't wait for gateway)
-  // Session key is deterministic, so we can proceed immediately
-  const sessionLabel = formatSessionLabel(project.name, role, level, botName);
-  ensureSessionFireAndForget(sessionKey, model, workspaceDir, rc, timeouts.sessionPatchMs, sessionLabel);
+  // Step 3+4: Dispatch worker (gateway session or CLI agent)
+  const dispatchMode = (pluginConfig?.dispatchMode as string) ?? "gateway";
+  const cliAgentConfig = (pluginConfig?.cliAgent as CliAgentConfig | undefined) ?? CLI_AGENT_DEFAULTS;
 
-  // Step 4: Send task to agent (fire-and-forget)
-  // Model is set on the session via sessions.patch (step 3), not on the agent RPC —
-  // the gateway's agent endpoint rejects unknown properties like 'model'.
-  sendToAgent(sessionKey, taskMessage, {
-    agentId, projectName: project.name, issueId, role, level, slotIndex, fromLabel,
-    orchestratorSessionKey: opts.sessionKey, workspaceDir,
-    dispatchTimeoutMs: timeouts.dispatchMs,
-    extraSystemPrompt: roleInstructions.trim() || undefined,
-    runCommand: rc,
-  });
+  if (dispatchMode === "cli-agent") {
+    // CLI agent mode: spawn an external CLI process (Claude Code, Codex, Copilot, etc.)
+    const cliResult = spawnCliAgent({
+      config: cliAgentConfig,
+      model,
+      taskMessage,
+      roleInstructions,
+      repoPath: project.repo,
+      sessionId: existingSessionKey,
+      workspaceDir,
+      projectSlug: project.slug,
+      projectName: project.name,
+      issueId,
+      role,
+      level,
+      slotIndex,
+      channels: project.channels,
+      pluginConfig,
+      runCommand: rc,
+    });
+    // Use the CLI session ID as the session key for state tracking
+    sessionKey = cliResult.sessionId;
+  } else {
+    // Gateway mode (default): dispatch via OpenClaw gateway session
+    const sessionLabel = formatSessionLabel(project.name, role, level, botName);
+    ensureSessionFireAndForget(sessionKey, model, workspaceDir, rc, timeouts.sessionPatchMs, sessionLabel);
+
+    sendToAgent(sessionKey, taskMessage, {
+      agentId, projectName: project.name, issueId, role, level, slotIndex, fromLabel,
+      orchestratorSessionKey: opts.sessionKey, workspaceDir,
+      dispatchTimeoutMs: timeouts.dispatchMs,
+      extraSystemPrompt: roleInstructions.trim() || undefined,
+      runCommand: rc,
+    });
+  }
 
   // Step 5: Update worker state
   try {
