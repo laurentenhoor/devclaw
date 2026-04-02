@@ -7,7 +7,7 @@
  *
  * Designed to be CLI-agnostic: the command, args, and flags are all configurable.
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { log as auditLog } from "../audit.js";
@@ -155,7 +155,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     ...(config.env ?? {}),
   };
 
-  let child;
+  let child: ChildProcess;
   try {
     child = spawn(config.command, args, {
       cwd: config.workdirFlag ? undefined : resolvedRepo,
@@ -262,7 +262,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     model,
     pid: child.pid,
     sessionId: trackingSessionId,
-    resumed: !!sessionId,
+    resumed: !!resumeSessionId,
   }).catch(() => {});
 
   return { sessionId: trackingSessionId };
@@ -320,11 +320,15 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
     if (project) {
       const roleWorker = getRoleWorker(project, role);
       const slot = roleWorker.levels[level]?.[si];
-      if (slot && slot.issueId && String(slot.issueId) !== String(issueId)) {
+      const slotIssueChanged = slot && slot.issueId && String(slot.issueId) !== String(issueId);
+      const slotSessionKey = (slot as { sessionKey?: string } | undefined)?.sessionKey;
+      const slotSessionMismatch = slotSessionKey && slotSessionKey !== sessionId;
+      if (slotIssueChanged || slotSessionMismatch) {
         await auditLog(workspaceDir, "cli_agent_stale_exit", {
           project: projectName, issue: issueId, role,
-          currentSlotIssue: slot.issueId,
-          message: "Slot reassigned — skipping completion for stale process",
+          currentSlotIssue: slot?.issueId,
+          currentSlotSessionKey: slotSessionKey,
+          message: "Slot reassigned or session changed — skipping completion for stale process",
         });
         return;
       }
