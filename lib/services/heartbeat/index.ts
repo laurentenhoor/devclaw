@@ -46,6 +46,7 @@ type ServiceContext = {
 
 export function registerHeartbeatService(api: OpenClawPluginApi, pluginCtx: PluginContext) {
   let intervalId: ReturnType<typeof setInterval> | null = null;
+  let startupTimeoutId: ReturnType<typeof setTimeout> | null = null;
 
   api.registerService({
     id: "devclaw-heartbeat",
@@ -63,7 +64,10 @@ export function registerHeartbeatService(api: OpenClawPluginApi, pluginCtx: Plug
       // Run an immediate tick shortly after startup so queued work is picked up
       // right away instead of waiting for the full interval (up to 60s).
       // The 2s delay lets the plugin and providers fully initialize first.
-      setTimeout(() => runHeartbeatTick(pluginCtx, svcCtx.logger), 2_000);
+      startupTimeoutId = setTimeout(() => {
+        startupTimeoutId = null;
+        runHeartbeatTick(pluginCtx, svcCtx.logger);
+      }, 2_000);
 
       // Keep the promise pending until the service is stopped.
       // Without this, OpenClaw's service lifecycle treats a resolved start()
@@ -86,6 +90,10 @@ export function registerHeartbeatService(api: OpenClawPluginApi, pluginCtx: Plug
     },
 
     stop: async (svcCtx) => {
+      if (startupTimeoutId) {
+        clearTimeout(startupTimeoutId);
+        startupTimeoutId = null;
+      }
       if (intervalId) {
         clearInterval(intervalId);
         intervalId = null;
