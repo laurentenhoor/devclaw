@@ -60,8 +60,10 @@ export type CliDispatchOpts = {
   taskMessage: string;
   roleInstructions: string;
   repoPath: string;
-  /** Existing session ID for resume (feedback cycles) */
-  sessionId: string | null;
+  /** Pre-generated tracking ID for this dispatch. Used for slot state, process tracking, and audit. */
+  trackingSessionId: string;
+  /** CLI resume session ID to pass via --resume flag. Null for fresh dispatches. */
+  resumeSessionId: string | null;
   /** Metadata for audit and state management */
   workspaceDir: string;
   projectSlug: string;
@@ -79,7 +81,7 @@ export type CliDispatchOpts = {
 // Active process tracking (for health checks)
 // ---------------------------------------------------------------------------
 
-type TrackedProcess = { pid: number; startTime: string; issueId: number; sessionId: string };
+type TrackedProcess = { pid: number | undefined; startTime: string; issueId: number; sessionId: string };
 
 /** Tracked CLI agent processes, keyed by sessionId (unique per spawn). */
 const activeProcesses = new Map<string, TrackedProcess>();
@@ -122,7 +124,7 @@ export function isCliAgentActive(projectSlug: string, role: string, level: strin
  * leaking sensitive content in process listings.
  */
 export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
-  const { config, model, taskMessage, roleInstructions, repoPath, sessionId } = opts;
+  const { config, model, taskMessage, roleInstructions, repoPath, trackingSessionId, resumeSessionId } = opts;
   const resolvedRepo = resolveRepoPath(repoPath);
 
   // Build the full prompt (role instructions + task message)
@@ -137,17 +139,15 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     args.push(config.modelFlag, model);
   }
 
-  if (sessionId && config.resumeFlag) {
-    args.push(config.resumeFlag, sessionId);
+  if (resumeSessionId && config.resumeFlag) {
+    args.push(config.resumeFlag, resumeSessionId);
   }
 
   if (config.workdirFlag) {
     args.push(config.workdirFlag, resolvedRepo);
   }
 
-  // Pre-generate session ID (child.pid may be undefined on spawn error)
   const sk = slotKey(opts.projectSlug, opts.role, opts.level, opts.slotIndex);
-  const newSessionId = sessionId ?? `cli-${Date.now()}-${sk}`;
 
   // Spawn the process (stdin piped so we can write the prompt)
   const env = {
@@ -173,9 +173,9 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
       ...opts,
       exitCode: 1, signal: null,
       stdout: "", stderr: (err as Error).message,
-      sessionId: newSessionId,
+      sessionId: trackingSessionId,
     }).catch(() => {});
-    return { sessionId: newSessionId };
+    return { sessionId: trackingSessionId };
   }
 
   // Write prompt via stdin (avoids arg-length limits and process listing leaks)
@@ -185,13 +185,13 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
   }
 
   // Track the process by sessionId (unique) with slot index for lookup
-  activeProcesses.set(newSessionId, {
-    pid: child.pid!,
+  activeProcesses.set(trackingSessionId, {
+    pid: child.pid,
     startTime: new Date().toISOString(),
     issueId: opts.issueId,
-    sessionId: newSessionId,
+    sessionId: trackingSessionId,
   });
-  slotIndex.set(sk, newSessionId);
+  slotIndex.set(sk, trackingSessionId);
 
   // Collect output for audit (with size cap to prevent memory issues)
   const maxBytes = config.maxOutputBytes ?? 1_048_576;
@@ -208,10 +208,10 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
 
   // Cleanup helper — only removes tracking if sessionId matches (prevents race with re-dispatch)
   function cleanupTracking() {
-    if (activeProcesses.get(newSessionId)?.sessionId === newSessionId) {
-      activeProcesses.delete(newSessionId);
+    if (activeProcesses.get(trackingSessionId)?.sessionId === trackingSessionId) {
+      activeProcesses.delete(trackingSessionId);
     }
-    if (slotIndex.get(sk) === newSessionId) {
+    if (slotIndex.get(sk) === trackingSessionId) {
       slotIndex.delete(sk);
     }
   }
@@ -223,7 +223,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
       ...opts,
       exitCode: 1, signal: null,
       stdout, stderr: stderr + `\nSpawn error: ${err.message}`,
-      sessionId: newSessionId,
+      sessionId: trackingSessionId,
     }).catch((exitErr) => {
       auditLog(opts.workspaceDir, "cli_agent_error", {
         project: opts.projectName, issue: opts.issueId, role: opts.role,
@@ -241,7 +241,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
       signal,
       stdout,
       stderr,
-      sessionId: newSessionId,
+      sessionId: trackingSessionId,
     }).catch((err) => {
       auditLog(opts.workspaceDir, "cli_agent_error", {
         project: opts.projectName,
@@ -261,11 +261,11 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     command: config.command,
     model,
     pid: child.pid,
-    sessionId: newSessionId,
+    sessionId: trackingSessionId,
     resumed: !!sessionId,
   }).catch(() => {});
 
-  return { sessionId: newSessionId };
+  return { sessionId: trackingSessionId };
 }
 
 // ---------------------------------------------------------------------------

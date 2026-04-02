@@ -289,10 +289,14 @@ export async function dispatchTask(
   if (isCliMode) {
     // CLI agent mode: record worker state FIRST so the slot is active
     // before the process can exit (prevents race with handleCliAgentExit)
-    const cliSessionId = existingSessionKey?.startsWith("cli-") ? existingSessionKey : `cli-${Date.now()}-${project.slug}-${role}-${level}-${slotIndex}`;
+    // Generate a single tracking ID used for slot state, process tracking, and audit.
+    // Separate from the resume ID which is only passed to --resume for feedback cycles.
+    const cliTrackingId = `cli-${Date.now()}-${project.slug}-${role}-${level}-${slotIndex}`;
+    const cliResumeId = existingSessionKey?.startsWith("cli-") ? existingSessionKey : null;
+
     try {
       await recordWorkerState(workspaceDir, project.slug, role, slotIndex, {
-        issueId, level, sessionKey: cliSessionId, sessionAction: "spawn", fromLabel, name: botName,
+        issueId, level, sessionKey: cliTrackingId, sessionAction: "spawn", fromLabel, name: botName,
       });
     } catch (err) {
       await auditLog(workspaceDir, "dispatch", {
@@ -301,14 +305,14 @@ export async function dispatchTask(
       });
     }
 
-    const cliResult = spawnCliAgent({
+    spawnCliAgent({
       config: cliAgentConfig,
       model,
       taskMessage,
       roleInstructions,
       repoPath: project.repo,
-      // Only resume CLI sessions (cli-* prefix). Gateway session keys are not valid for CLI resume.
-      sessionId: existingSessionKey?.startsWith("cli-") ? existingSessionKey : null,
+      trackingSessionId: cliTrackingId,
+      resumeSessionId: cliResumeId,
       workspaceDir,
       projectSlug: project.slug,
       projectName: project.name,
@@ -320,7 +324,7 @@ export async function dispatchTask(
       pluginConfig,
       runCommand: rc,
     });
-    sessionKey = cliResult.sessionId;
+    sessionKey = cliTrackingId;
 
     // Skip step 5 below — already recorded
   } else {

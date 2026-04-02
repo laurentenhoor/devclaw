@@ -327,7 +327,10 @@ export async function checkWorkerHealth(opts: {
 
       // Case 1: Active with correct label but session is dead/missing
       // Skip for CLI agent workers — they don't use gateway sessions.
-      const isCliWorker = isCliAgentActive(projectSlug, role, level, slotIndex);
+      // Detect CLI workers by active process tracking OR cli-* session key prefix
+      // (the prefix check covers the window between process exit and slot deactivation).
+      const isCliWorker = isCliAgentActive(projectSlug, role, level, slotIndex)
+        || (typeof sessionKey === "string" && sessionKey.startsWith("cli-"));
       if (slot.active && sessionKey && sessions && !withinGracePeriod && !isCliWorker && !isSessionAlive(sessionKey, sessions)) {
         const fix: HealthFix = {
           issue: {
