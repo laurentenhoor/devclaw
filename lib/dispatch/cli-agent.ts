@@ -320,15 +320,17 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
     if (project) {
       const roleWorker = getRoleWorker(project, role);
       const slot = roleWorker.levels[level]?.[si];
-      const slotIssueChanged = slot && slot.issueId && String(slot.issueId) !== String(issueId);
-      const slotSessionKey = (slot as { sessionKey?: string } | undefined)?.sessionKey;
-      const slotSessionMismatch = slotSessionKey && slotSessionKey !== sessionId;
-      if (slotIssueChanged || slotSessionMismatch) {
+      const typedSlot = slot as { issueId?: unknown; active?: boolean; sessionKey?: string } | undefined;
+      const slotActive = typedSlot?.active === true;
+      const slotIssueMatches = typedSlot?.issueId != null && String(typedSlot.issueId) === String(issueId);
+      const slotSessionMatches = typedSlot?.sessionKey != null && typedSlot.sessionKey === sessionId;
+      if (!typedSlot || !slotActive || !slotIssueMatches || !slotSessionMatches) {
         await auditLog(workspaceDir, "cli_agent_stale_exit", {
           project: projectName, issue: issueId, role,
-          currentSlotIssue: slot?.issueId,
-          currentSlotSessionKey: slotSessionKey,
-          message: "Slot reassigned or session changed — skipping completion for stale process",
+          currentSlotIssue: typedSlot?.issueId,
+          currentSlotSessionKey: typedSlot?.sessionKey,
+          currentSlotActive: slotActive,
+          message: "Slot not active or reassigned — skipping completion for stale process",
         });
         return;
       }

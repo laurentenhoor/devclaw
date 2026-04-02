@@ -296,7 +296,7 @@ export async function dispatchTask(
 
     try {
       await recordWorkerState(workspaceDir, project.slug, role, slotIndex, {
-        issueId, level, sessionKey: cliTrackingId, sessionAction: "spawn", fromLabel, name: botName,
+        issueId, level, sessionKey: cliTrackingId, sessionAction: cliResumeId ? "send" : "spawn", fromLabel, name: botName,
       });
     } catch (err) {
       await auditLog(workspaceDir, "dispatch", {
