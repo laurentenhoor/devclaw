@@ -25,6 +25,7 @@ import { slotName } from "../names.js";
 
 import { buildTaskMessage, buildConflictFixMessage, buildAnnouncement, formatSessionLabel } from "./message-builder.js";
 import { ensureSessionFireAndForget, sendToAgent, shouldClearSession } from "./session.js";
+import { spawnCliAgent, CLI_AGENT_DEFAULTS, type CliAgentConfig } from "./cli-agent.js";
 import { acknowledgeComments, EYES_EMOJI } from "./acknowledge.js";
 
 export type DispatchOpts = {
@@ -100,44 +101,46 @@ export async function dispatchTask(
   const roleWorker = getRoleWorker(project, role);
   const slot = roleWorker.levels[level]?.[slotIndex] ?? emptySlot();
   let existingSessionKey = slot.sessionKey;
+  const dispatchMode = (pluginConfig?.dispatchMode as string) ?? "gateway";
+  const isCliMode = dispatchMode === "cli-agent";
 
-  // Deactivated slot: preserve session if same issue is returning (feedback cycle)
-  if (existingSessionKey && !slot.issueId) {
-    const isSameIssueReturn = slot.lastIssueId && String(issueId) === String(slot.lastIssueId);
-    if (!isSameIssueReturn) {
-      await rc(
-        ["openclaw", "gateway", "call", "sessions.delete", "--params", JSON.stringify({ key: existingSessionKey })],
-        { timeoutMs: 10_000 },
-      ).catch(() => {});
-      existingSessionKey = null;
+  // Gateway-only session management (skip for CLI agent mode)
+  if (!isCliMode) {
+    // Deactivated slot: preserve session if same issue is returning (feedback cycle)
+    if (existingSessionKey && !slot.issueId) {
+      const isSameIssueReturn = slot.lastIssueId && String(issueId) === String(slot.lastIssueId);
+      if (!isSameIssueReturn) {
+        await rc(
+          ["openclaw", "gateway", "call", "sessions.delete", "--params", JSON.stringify({ key: existingSessionKey })],
+          { timeoutMs: 10_000 },
+        ).catch(() => {});
+        existingSessionKey = null;
+      }
     }
-  }
 
-  // Context budget check: clear session if over budget (unless same issue — feedback cycle)
-  if (existingSessionKey && timeouts.sessionContextBudget < 1) {
-    const shouldClear = await shouldClearSession(existingSessionKey, slot.issueId, issueId, timeouts, workspaceDir, project.name, rc);
-    if (shouldClear) {
-      // Delete the gateway session (await to prevent race with later sessions.patch)
-      await rc(
-        ["openclaw", "gateway", "call", "sessions.delete", "--params", JSON.stringify({ key: existingSessionKey })],
-        { timeoutMs: 10_000 },
-      ).catch(() => {});
-      await updateSlot(workspaceDir, project.slug, role, level, slotIndex, {
-        sessionKey: null,
-      });
-      existingSessionKey = null;
+    // Context budget check: clear session if over budget (unless same issue — feedback cycle)
+    if (existingSessionKey && timeouts.sessionContextBudget < 1) {
+      const shouldClear = await shouldClearSession(existingSessionKey, slot.issueId, issueId, timeouts, workspaceDir, project.name, rc);
+      if (shouldClear) {
+        await rc(
+          ["openclaw", "gateway", "call", "sessions.delete", "--params", JSON.stringify({ key: existingSessionKey })],
+          { timeoutMs: 10_000 },
+        ).catch(() => {});
+        await updateSlot(workspaceDir, project.slug, role, level, slotIndex, {
+          sessionKey: null,
+        });
+        existingSessionKey = null;
+      }
     }
   }
 
   // Compute session key deterministically (avoids waiting for gateway)
   // Slot name provides both collision prevention and human-readable identity
   const botName = slotName(project.name, role, level, slotIndex);
-  const sessionKey = `agent:${agentId ?? "unknown"}:subagent:${project.name}-${role}-${level}-${botName.toLowerCase()}`;
+  let sessionKey = `agent:${agentId ?? "unknown"}:subagent:${project.name}-${role}-${level}-${botName.toLowerCase()}`;
 
-  // Clear stale session key if it doesn't match the current deterministic key
-  // (handles migration from old numeric format like ...-0 to name-based ...-Cordelia)
-  if (existingSessionKey && existingSessionKey !== sessionKey) {
-    // Delete the orphaned gateway session (await to prevent race with later sessions.patch)
+  // Gateway-only: clear stale session key if it doesn't match the current deterministic key
+  if (!isCliMode && existingSessionKey && existingSessionKey !== sessionKey) {
     await rc(
       ["openclaw", "gateway", "call", "sessions.delete", "--params", JSON.stringify({ key: existingSessionKey })],
       { timeoutMs: 10_000 },
@@ -280,34 +283,78 @@ export async function dispatchTask(
     }).catch(() => {});
   });
 
-  // Step 3: Ensure session exists (fire-and-forget — don't wait for gateway)
-  // Session key is deterministic, so we can proceed immediately
-  const sessionLabel = formatSessionLabel(project.name, role, level, botName);
-  ensureSessionFireAndForget(sessionKey, model, workspaceDir, rc, timeouts.sessionPatchMs, sessionLabel);
+  // Step 3+4: Dispatch worker (gateway session or CLI agent)
+  const cliAgentConfig: CliAgentConfig = { ...CLI_AGENT_DEFAULTS, ...(pluginConfig?.cliAgent as Partial<CliAgentConfig> | undefined) };
 
-  // Step 4: Send task to agent (fire-and-forget)
-  // Model is set on the session via sessions.patch (step 3), not on the agent RPC —
-  // the gateway's agent endpoint rejects unknown properties like 'model'.
-  sendToAgent(sessionKey, taskMessage, {
-    agentId, projectName: project.name, issueId, role, level, slotIndex, fromLabel,
-    orchestratorSessionKey: opts.sessionKey, workspaceDir,
-    dispatchTimeoutMs: timeouts.dispatchMs,
-    extraSystemPrompt: roleInstructions.trim() || undefined,
-    runCommand: rc,
-  });
+  if (isCliMode) {
+    // CLI agent mode: record worker state FIRST so the slot is active
+    // before the process can exit (prevents race with handleCliAgentExit)
+    // Generate a single tracking ID used for slot state, process tracking, and audit.
+    // Separate from the resume ID which is only passed to --resume for feedback cycles.
+    const cliTrackingId = `cli-${Date.now()}-${project.slug}-${role}-${level}-${slotIndex}`;
+    const cliResumeId = existingSessionKey?.startsWith("cli-") ? existingSessionKey : null;
 
-  // Step 5: Update worker state
-  try {
-    await recordWorkerState(workspaceDir, project.slug, role, slotIndex, {
-      issueId, level, sessionKey, sessionAction, fromLabel, name: botName,
+    try {
+      await recordWorkerState(workspaceDir, project.slug, role, slotIndex, {
+        issueId, level, sessionKey: cliTrackingId, sessionAction: cliResumeId ? "send" : "spawn", fromLabel, name: botName,
+      });
+    } catch (err) {
+      await auditLog(workspaceDir, "dispatch", {
+        project: project.name, issue: issueId, role,
+        warning: "CLI state pre-record failed", error: (err as Error).message,
+      });
+    }
+
+    spawnCliAgent({
+      config: cliAgentConfig,
+      model,
+      taskMessage,
+      roleInstructions,
+      repoPath: project.repo,
+      trackingSessionId: cliTrackingId,
+      resumeSessionId: cliResumeId,
+      workspaceDir,
+      projectSlug: project.slug,
+      projectName: project.name,
+      issueId,
+      role,
+      level,
+      slotIndex,
+      channels: project.channels,
+      pluginConfig,
+      runCommand: rc,
     });
-  } catch (err) {
-    // Session is already dispatched — log warning but don't fail
-    await auditLog(workspaceDir, "dispatch", {
-      project: project.name, issue: issueId, role,
-      warning: "State update failed after successful dispatch",
-      error: (err as Error).message, sessionKey,
+    sessionKey = cliTrackingId;
+
+    // Skip step 5 below — already recorded
+  } else {
+    // Gateway mode (default): dispatch via OpenClaw gateway session
+    const sessionLabel = formatSessionLabel(project.name, role, level, botName);
+    ensureSessionFireAndForget(sessionKey, model, workspaceDir, rc, timeouts.sessionPatchMs, sessionLabel);
+
+    sendToAgent(sessionKey, taskMessage, {
+      agentId, projectName: project.name, issueId, role, level, slotIndex, fromLabel,
+      orchestratorSessionKey: opts.sessionKey, workspaceDir,
+      dispatchTimeoutMs: timeouts.dispatchMs,
+      extraSystemPrompt: roleInstructions.trim() || undefined,
+      runCommand: rc,
     });
+  }
+
+  // Step 5: Update worker state (skip for CLI mode — already recorded before spawn)
+  if (!isCliMode) {
+    try {
+      await recordWorkerState(workspaceDir, project.slug, role, slotIndex, {
+        issueId, level, sessionKey, sessionAction, fromLabel, name: botName,
+      });
+    } catch (err) {
+      // Session is already dispatched — log warning but don't fail
+      await auditLog(workspaceDir, "dispatch", {
+        project: project.name, issue: issueId, role,
+        warning: "State update failed after successful dispatch",
+        error: (err as Error).message, sessionKey,
+      });
+    }
   }
 
   // Step 6: Audit
