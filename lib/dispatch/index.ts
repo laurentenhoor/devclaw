@@ -287,14 +287,28 @@ export async function dispatchTask(
   const cliAgentConfig: CliAgentConfig = { ...CLI_AGENT_DEFAULTS, ...(pluginConfig?.cliAgent as Partial<CliAgentConfig> | undefined) };
 
   if (isCliMode) {
-    // CLI agent mode: spawn an external CLI process (Claude Code, Codex, Copilot, etc.)
+    // CLI agent mode: record worker state FIRST so the slot is active
+    // before the process can exit (prevents race with handleCliAgentExit)
+    const cliSessionId = existingSessionKey?.startsWith("cli-") ? existingSessionKey : `cli-${Date.now()}-${project.slug}-${role}-${level}-${slotIndex}`;
+    try {
+      await recordWorkerState(workspaceDir, project.slug, role, slotIndex, {
+        issueId, level, sessionKey: cliSessionId, sessionAction: "spawn", fromLabel, name: botName,
+      });
+    } catch (err) {
+      await auditLog(workspaceDir, "dispatch", {
+        project: project.name, issue: issueId, role,
+        warning: "CLI state pre-record failed", error: (err as Error).message,
+      });
+    }
+
     const cliResult = spawnCliAgent({
       config: cliAgentConfig,
       model,
       taskMessage,
       roleInstructions,
       repoPath: project.repo,
-      sessionId: existingSessionKey,
+      // Only resume CLI sessions (cli-* prefix). Gateway session keys are not valid for CLI resume.
+      sessionId: existingSessionKey?.startsWith("cli-") ? existingSessionKey : null,
       workspaceDir,
       projectSlug: project.slug,
       projectName: project.name,
@@ -306,8 +320,9 @@ export async function dispatchTask(
       pluginConfig,
       runCommand: rc,
     });
-    // Use the CLI session ID as the session key for state tracking
     sessionKey = cliResult.sessionId;
+
+    // Skip step 5 below — already recorded
   } else {
     // Gateway mode (default): dispatch via OpenClaw gateway session
     const sessionLabel = formatSessionLabel(project.name, role, level, botName);
@@ -322,18 +337,20 @@ export async function dispatchTask(
     });
   }
 
-  // Step 5: Update worker state
-  try {
-    await recordWorkerState(workspaceDir, project.slug, role, slotIndex, {
-      issueId, level, sessionKey, sessionAction, fromLabel, name: botName,
-    });
-  } catch (err) {
-    // Session is already dispatched — log warning but don't fail
-    await auditLog(workspaceDir, "dispatch", {
-      project: project.name, issue: issueId, role,
-      warning: "State update failed after successful dispatch",
-      error: (err as Error).message, sessionKey,
-    });
+  // Step 5: Update worker state (skip for CLI mode — already recorded before spawn)
+  if (!isCliMode) {
+    try {
+      await recordWorkerState(workspaceDir, project.slug, role, slotIndex, {
+        issueId, level, sessionKey, sessionAction, fromLabel, name: botName,
+      });
+    } catch (err) {
+      // Session is already dispatched — log warning but don't fail
+      await auditLog(workspaceDir, "dispatch", {
+        project: project.name, issue: issueId, role,
+        warning: "State update failed after successful dispatch",
+        error: (err as Error).message, sessionKey,
+      });
+    }
   }
 
   // Step 6: Audit
