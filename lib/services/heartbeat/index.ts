@@ -50,7 +50,7 @@ export function registerHeartbeatService(api: OpenClawPluginApi, pluginCtx: Plug
   api.registerService({
     id: "devclaw-heartbeat",
 
-    start: async (svcCtx: ServiceContext) => {
+    start: async (svcCtx: ServiceContext & { abortSignal?: AbortSignal }) => {
       const { intervalSeconds } = HEARTBEAT_DEFAULTS;
 
       // Config + agent discovery happen per-tick so the heartbeat automatically
@@ -64,6 +64,15 @@ export function registerHeartbeatService(api: OpenClawPluginApi, pluginCtx: Plug
       // right away instead of waiting for the full interval (up to 60s).
       // The 2s delay lets the plugin and providers fully initialize first.
       setTimeout(() => runHeartbeatTick(pluginCtx, svcCtx.logger), 2_000);
+
+      // Keep the promise pending until the service is stopped via abort signal.
+      // Without this, OpenClaw's service lifecycle treats a resolved start()
+      // promise as "service exited" and marks it stopped immediately.
+      // See: openclaw/openclaw#20502, openclaw/openclaw#19854
+      await new Promise<void>((resolve) => {
+        if (svcCtx.abortSignal?.aborted) { resolve(); return; }
+        svcCtx.abortSignal?.addEventListener("abort", () => resolve(), { once: true });
+      });
     },
 
     stop: async (svcCtx) => {
@@ -98,10 +107,10 @@ async function runHeartbeatTick(
   _tickRunning = true;
   try {
     const config = resolveHeartbeatConfig(ctx.pluginConfig);
-    if (!config.enabled) return;
+    if (!config.enabled) { _tickRunning = false; return; }
 
     const agents = discoverAgents(ctx.config);
-    if (agents.length === 0) return;
+    if (agents.length === 0) { _tickRunning = false; return; }
 
     const result = await processAllAgents(agents, config, ctx.pluginConfig, logger, ctx.runCommand, ctx.runtime);
     logTickResult(result, logger);
