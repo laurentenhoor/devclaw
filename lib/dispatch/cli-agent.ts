@@ -34,12 +34,6 @@ export type CliAgentConfig = {
   workdirFlag?: string;
   /** Additional environment variables for the CLI process */
   env?: Record<string, string>;
-  /**
-   * Map exit codes to completion results per role.
-   * Default: exit 0 → role-specific success, non-zero → "blocked".
-   * Role-specific success: developer/architect → "done", tester → "pass", reviewer → "approve".
-   */
-  exitCodeMapping?: Record<string, string>;
   /** Maximum stdout/stderr buffer size in bytes (default: 1MB). Prevents memory issues with long-running agents. */
   maxOutputBytes?: number;
 };
@@ -85,14 +79,22 @@ export type CliDispatchOpts = {
 // Active process tracking (for health checks)
 // ---------------------------------------------------------------------------
 
-/** Tracked CLI agent processes. Consulted by health checks to avoid treating live CLI workers as dead. */
-const activeProcesses = new Map<string, { pid: number; startTime: string; issueId: number; processKey: string }>();
+type TrackedProcess = { pid: number; startTime: string; issueId: number; sessionId: string };
+
+/** Tracked CLI agent processes, keyed by sessionId (unique per spawn). */
+const activeProcesses = new Map<string, TrackedProcess>();
+
+/** Slot → sessionId index for fast lookup by slot coordinates. */
+const slotIndex = new Map<string, string>();
+
+function slotKey(projectSlug: string, role: string, level: string, idx: number): string {
+  return `${projectSlug}-${role}-${level}-${idx}`;
+}
 
 /**
- * Get all active CLI agent processes. Used by health checks to distinguish
- * CLI-dispatched workers from gateway-dispatched workers.
+ * Get all active CLI agent processes. Used by health checks.
  */
-export function getActiveCliProcesses(): Map<string, { pid: number; startTime: string; issueId: number; processKey: string }> {
+export function getActiveCliProcesses(): Map<string, TrackedProcess> {
   return activeProcesses;
 }
 
@@ -100,9 +102,10 @@ export function getActiveCliProcesses(): Map<string, { pid: number; startTime: s
  * Check if a worker slot is being served by an active CLI agent process.
  * Health checks should call this before treating a worker as stale.
  */
-export function isCliAgentActive(projectSlug: string, role: string, level: string, slotIndex: number): boolean {
-  const processKey = `${projectSlug}-${role}-${level}-${slotIndex}`;
-  return activeProcesses.has(processKey);
+export function isCliAgentActive(projectSlug: string, role: string, level: string, idx: number): boolean {
+  const key = slotKey(projectSlug, role, level, idx);
+  const sid = slotIndex.get(key);
+  return sid !== undefined && activeProcesses.has(sid);
 }
 
 // ---------------------------------------------------------------------------
@@ -114,6 +117,9 @@ export function isCliAgentActive(projectSlug: string, role: string, level: strin
  *
  * Fire-and-forget: the process runs in the background. On exit,
  * completion is handled automatically via executeCompletion().
+ *
+ * The prompt is sent via stdin to avoid OS arg-length limits and
+ * leaking sensitive content in process listings.
  */
 export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
   const { config, model, taskMessage, roleInstructions, repoPath, sessionId } = opts;
@@ -124,7 +130,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     ? `${roleInstructions.trim()}\n\n---\n\n${taskMessage}`
     : taskMessage;
 
-  // Build CLI args
+  // Build CLI args (prompt is NOT in args — sent via stdin)
   const args = [...config.baseArgs];
 
   if (config.modelFlag && model) {
@@ -139,16 +145,11 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     args.push(config.workdirFlag, resolvedRepo);
   }
 
-  // The prompt goes as the last positional arg
-  args.push(fullPrompt);
-
-  // Process key for tracking
-  const processKey = `${opts.projectSlug}-${opts.role}-${opts.level}-${opts.slotIndex}`;
-
   // Pre-generate session ID (child.pid may be undefined on spawn error)
-  const newSessionId = sessionId ?? `cli-${Date.now()}-${processKey}`;
+  const sk = slotKey(opts.projectSlug, opts.role, opts.level, opts.slotIndex);
+  const newSessionId = sessionId ?? `cli-${Date.now()}-${sk}`;
 
-  // Spawn the process
+  // Spawn the process (stdin piped so we can write the prompt)
   const env = {
     ...process.env,
     ...(config.env ?? {}),
@@ -159,7 +160,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     child = spawn(config.command, args, {
       cwd: config.workdirFlag ? undefined : resolvedRepo,
       env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       detached: false,
     });
   } catch (err) {
@@ -168,7 +169,6 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
       project: opts.projectName, issue: opts.issueId, role: opts.role,
       command: config.command, error: (err as Error).message,
     }).catch(() => {});
-    // Return session ID but don't track — completion will handle cleanup
     handleCliAgentExit({
       ...opts,
       exitCode: 1, signal: null,
@@ -178,13 +178,20 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     return { sessionId: newSessionId };
   }
 
-  // Track the process
-  activeProcesses.set(processKey, {
+  // Write prompt via stdin (avoids arg-length limits and process listing leaks)
+  if (child.stdin) {
+    child.stdin.write(fullPrompt);
+    child.stdin.end();
+  }
+
+  // Track the process by sessionId (unique) with slot index for lookup
+  activeProcesses.set(newSessionId, {
     pid: child.pid!,
     startTime: new Date().toISOString(),
     issueId: opts.issueId,
-    processKey,
+    sessionId: newSessionId,
   });
+  slotIndex.set(sk, newSessionId);
 
   // Collect output for audit (with size cap to prevent memory issues)
   const maxBytes = config.maxOutputBytes ?? 1_048_576;
@@ -199,9 +206,19 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     if (stderrBytes < maxBytes) { stderr += chunk.toString(); stderrBytes += chunk.length; }
   });
 
+  // Cleanup helper — only removes tracking if sessionId matches (prevents race with re-dispatch)
+  function cleanupTracking() {
+    if (activeProcesses.get(newSessionId)?.sessionId === newSessionId) {
+      activeProcesses.delete(newSessionId);
+    }
+    if (slotIndex.get(sk) === newSessionId) {
+      slotIndex.delete(sk);
+    }
+  }
+
   // Handle spawn errors (e.g. command not found, ENOENT, permission denied)
   child.on("error", (err) => {
-    activeProcesses.delete(processKey);
+    cleanupTracking();
     handleCliAgentExit({
       ...opts,
       exitCode: 1, signal: null,
@@ -217,7 +234,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
 
   // Handle completion on exit
   child.on("exit", (code, signal) => {
-    activeProcesses.delete(processKey);
+    cleanupTracking();
     handleCliAgentExit({
       ...opts,
       exitCode: code,
@@ -272,7 +289,7 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
   stderr: string;
   sessionId: string;
 }): Promise<void> {
-  const { workspaceDir, projectSlug, projectName, issueId, role, level, slotIndex,
+  const { workspaceDir, projectSlug, projectName, issueId, role, level, slotIndex: si,
     exitCode, signal, stdout, stderr, sessionId } = opts;
 
   // Save output for debugging (truncate to avoid unbounded disk writes)
@@ -297,15 +314,13 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
   // Verify the current slot still belongs to this issue before completing.
   // This prevents a race where an old process clears a newer worker's state.
   try {
-    const { loadProjectBySlug, getProject, getRoleWorker } = await import("../projects/index.js");
-    const { readProjects } = await import("../projects/index.js");
+    const { readProjects, getRoleWorker } = await import("../projects/index.js");
     const data = await readProjects(workspaceDir);
     const project = data.projects[projectSlug];
     if (project) {
       const roleWorker = getRoleWorker(project, role);
-      const slot = roleWorker.levels[level]?.[slotIndex];
+      const slot = roleWorker.levels[level]?.[si];
       if (slot && slot.issueId && String(slot.issueId) !== String(issueId)) {
-        // Slot has been reassigned to a different issue — don't touch it
         await auditLog(workspaceDir, "cli_agent_stale_exit", {
           project: projectName, issue: issueId, role,
           currentSlotIssue: slot.issueId,
@@ -343,7 +358,7 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
       channels: opts.channels,
       pluginConfig: opts.pluginConfig,
       level,
-      slotIndex,
+      slotIndex: si,
       workflow,
       runCommand: opts.runCommand,
     });
@@ -352,7 +367,7 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
     try {
       await deactivateWorker(workspaceDir, projectSlug, role, {
         level,
-        slotIndex,
+        slotIndex: si,
         issueId: String(issueId),
       });
     } catch { /* best-effort */ }

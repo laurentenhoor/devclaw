@@ -25,7 +25,7 @@ import { slotName } from "../names.js";
 
 import { buildTaskMessage, buildConflictFixMessage, buildAnnouncement, formatSessionLabel } from "./message-builder.js";
 import { ensureSessionFireAndForget, sendToAgent, shouldClearSession } from "./session.js";
-import { spawnCliAgent, CLI_AGENT_DEFAULTS, isCliAgentActive, type CliAgentConfig } from "./cli-agent.js";
+import { spawnCliAgent, CLI_AGENT_DEFAULTS, type CliAgentConfig } from "./cli-agent.js";
 import { acknowledgeComments, EYES_EMOJI } from "./acknowledge.js";
 
 export type DispatchOpts = {
@@ -284,7 +284,7 @@ export async function dispatchTask(
   });
 
   // Step 3+4: Dispatch worker (gateway session or CLI agent)
-  const cliAgentConfig = (pluginConfig?.cliAgent as CliAgentConfig | undefined) ?? CLI_AGENT_DEFAULTS;
+  const cliAgentConfig: CliAgentConfig = { ...CLI_AGENT_DEFAULTS, ...(pluginConfig?.cliAgent as Partial<CliAgentConfig> | undefined) };
 
   if (isCliMode) {
     // CLI agent mode: spawn an external CLI process (Claude Code, Codex, Copilot, etc.)

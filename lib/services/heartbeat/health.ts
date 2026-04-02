@@ -493,9 +493,11 @@ export async function checkWorkerHealth(opts: {
         }
       }
 
-      // Case 3: Active with correct label and alive session — check for staleness
-      // For CLI workers, use time-based staleness only (no gateway session to query).
-      if (slot.active && slot.startTime && sessionKey && !isCliWorker && sessions && isSessionAlive(sessionKey, sessions)) {
+      // Case 3: Active with correct label — check for staleness.
+      // Gateway workers: check if session is alive. CLI workers: time-based only.
+      const isAliveGateway = !isCliWorker && sessionKey && sessions && isSessionAlive(sessionKey, sessions);
+      const shouldCheckStaleness = isAliveGateway || isCliWorker;
+      if (slot.active && slot.startTime && shouldCheckStaleness) {
         const hours = (Date.now() - new Date(slot.startTime).getTime()) / 3_600_000;
         if (hours > staleWorkerHours) {
           const fix: HealthFix = {
