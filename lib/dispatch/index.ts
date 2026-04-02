@@ -25,7 +25,7 @@ import { slotName } from "../names.js";
 
 import { buildTaskMessage, buildConflictFixMessage, buildAnnouncement, formatSessionLabel } from "./message-builder.js";
 import { ensureSessionFireAndForget, sendToAgent, shouldClearSession } from "./session.js";
-import { spawnCliAgent, CLI_AGENT_DEFAULTS, type CliAgentConfig } from "./cli-agent.js";
+import { spawnCliAgent, CLI_AGENT_DEFAULTS, isCliAgentActive, type CliAgentConfig } from "./cli-agent.js";
 import { acknowledgeComments, EYES_EMOJI } from "./acknowledge.js";
 
 export type DispatchOpts = {
@@ -101,32 +101,36 @@ export async function dispatchTask(
   const roleWorker = getRoleWorker(project, role);
   const slot = roleWorker.levels[level]?.[slotIndex] ?? emptySlot();
   let existingSessionKey = slot.sessionKey;
+  const dispatchMode = (pluginConfig?.dispatchMode as string) ?? "gateway";
+  const isCliMode = dispatchMode === "cli-agent";
 
-  // Deactivated slot: preserve session if same issue is returning (feedback cycle)
-  if (existingSessionKey && !slot.issueId) {
-    const isSameIssueReturn = slot.lastIssueId && String(issueId) === String(slot.lastIssueId);
-    if (!isSameIssueReturn) {
-      await rc(
-        ["openclaw", "gateway", "call", "sessions.delete", "--params", JSON.stringify({ key: existingSessionKey })],
-        { timeoutMs: 10_000 },
-      ).catch(() => {});
-      existingSessionKey = null;
+  // Gateway-only session management (skip for CLI agent mode)
+  if (!isCliMode) {
+    // Deactivated slot: preserve session if same issue is returning (feedback cycle)
+    if (existingSessionKey && !slot.issueId) {
+      const isSameIssueReturn = slot.lastIssueId && String(issueId) === String(slot.lastIssueId);
+      if (!isSameIssueReturn) {
+        await rc(
+          ["openclaw", "gateway", "call", "sessions.delete", "--params", JSON.stringify({ key: existingSessionKey })],
+          { timeoutMs: 10_000 },
+        ).catch(() => {});
+        existingSessionKey = null;
+      }
     }
-  }
 
-  // Context budget check: clear session if over budget (unless same issue — feedback cycle)
-  if (existingSessionKey && timeouts.sessionContextBudget < 1) {
-    const shouldClear = await shouldClearSession(existingSessionKey, slot.issueId, issueId, timeouts, workspaceDir, project.name, rc);
-    if (shouldClear) {
-      // Delete the gateway session (await to prevent race with later sessions.patch)
-      await rc(
-        ["openclaw", "gateway", "call", "sessions.delete", "--params", JSON.stringify({ key: existingSessionKey })],
-        { timeoutMs: 10_000 },
-      ).catch(() => {});
-      await updateSlot(workspaceDir, project.slug, role, level, slotIndex, {
-        sessionKey: null,
-      });
-      existingSessionKey = null;
+    // Context budget check: clear session if over budget (unless same issue — feedback cycle)
+    if (existingSessionKey && timeouts.sessionContextBudget < 1) {
+      const shouldClear = await shouldClearSession(existingSessionKey, slot.issueId, issueId, timeouts, workspaceDir, project.name, rc);
+      if (shouldClear) {
+        await rc(
+          ["openclaw", "gateway", "call", "sessions.delete", "--params", JSON.stringify({ key: existingSessionKey })],
+          { timeoutMs: 10_000 },
+        ).catch(() => {});
+        await updateSlot(workspaceDir, project.slug, role, level, slotIndex, {
+          sessionKey: null,
+        });
+        existingSessionKey = null;
+      }
     }
   }
 
@@ -135,10 +139,8 @@ export async function dispatchTask(
   const botName = slotName(project.name, role, level, slotIndex);
   let sessionKey = `agent:${agentId ?? "unknown"}:subagent:${project.name}-${role}-${level}-${botName.toLowerCase()}`;
 
-  // Clear stale session key if it doesn't match the current deterministic key
-  // (handles migration from old numeric format like ...-0 to name-based ...-Cordelia)
-  if (existingSessionKey && existingSessionKey !== sessionKey) {
-    // Delete the orphaned gateway session (await to prevent race with later sessions.patch)
+  // Gateway-only: clear stale session key if it doesn't match the current deterministic key
+  if (!isCliMode && existingSessionKey && existingSessionKey !== sessionKey) {
     await rc(
       ["openclaw", "gateway", "call", "sessions.delete", "--params", JSON.stringify({ key: existingSessionKey })],
       { timeoutMs: 10_000 },
@@ -282,10 +284,9 @@ export async function dispatchTask(
   });
 
   // Step 3+4: Dispatch worker (gateway session or CLI agent)
-  const dispatchMode = (pluginConfig?.dispatchMode as string) ?? "gateway";
   const cliAgentConfig = (pluginConfig?.cliAgent as CliAgentConfig | undefined) ?? CLI_AGENT_DEFAULTS;
 
-  if (dispatchMode === "cli-agent") {
+  if (isCliMode) {
     // CLI agent mode: spawn an external CLI process (Claude Code, Codex, Copilot, etc.)
     const cliResult = spawnCliAgent({
       config: cliAgentConfig,

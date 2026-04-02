@@ -34,6 +34,14 @@ export type CliAgentConfig = {
   workdirFlag?: string;
   /** Additional environment variables for the CLI process */
   env?: Record<string, string>;
+  /**
+   * Map exit codes to completion results per role.
+   * Default: exit 0 → role-specific success, non-zero → "blocked".
+   * Role-specific success: developer/architect → "done", tester → "pass", reviewer → "approve".
+   */
+  exitCodeMapping?: Record<string, string>;
+  /** Maximum stdout/stderr buffer size in bytes (default: 1MB). Prevents memory issues with long-running agents. */
+  maxOutputBytes?: number;
 };
 
 export const CLI_AGENT_DEFAULTS: CliAgentConfig = {
@@ -41,6 +49,15 @@ export const CLI_AGENT_DEFAULTS: CliAgentConfig = {
   baseArgs: ["--print", "--permission-mode", "bypassPermissions", "--output-format", "text"],
   modelFlag: "--model",
   resumeFlag: "--resume",
+  maxOutputBytes: 1_048_576, // 1MB
+};
+
+/** Map role to the correct "success" completion result. */
+const ROLE_SUCCESS_RESULT: Record<string, string> = {
+  developer: "done",
+  architect: "done",
+  tester: "pass",
+  reviewer: "approve",
 };
 
 export type CliDispatchOpts = {
@@ -68,10 +85,24 @@ export type CliDispatchOpts = {
 // Active process tracking (for health checks)
 // ---------------------------------------------------------------------------
 
-const activeProcesses = new Map<string, { pid: number; startTime: string; issueId: number }>();
+/** Tracked CLI agent processes. Consulted by health checks to avoid treating live CLI workers as dead. */
+const activeProcesses = new Map<string, { pid: number; startTime: string; issueId: number; processKey: string }>();
 
-export function getActiveCliProcesses(): Map<string, { pid: number; startTime: string; issueId: number }> {
+/**
+ * Get all active CLI agent processes. Used by health checks to distinguish
+ * CLI-dispatched workers from gateway-dispatched workers.
+ */
+export function getActiveCliProcesses(): Map<string, { pid: number; startTime: string; issueId: number; processKey: string }> {
   return activeProcesses;
+}
+
+/**
+ * Check if a worker slot is being served by an active CLI agent process.
+ * Health checks should call this before treating a worker as stale.
+ */
+export function isCliAgentActive(projectSlug: string, role: string, level: string, slotIndex: number): boolean {
+  const processKey = `${projectSlug}-${role}-${level}-${slotIndex}`;
+  return activeProcesses.has(processKey);
 }
 
 // ---------------------------------------------------------------------------
@@ -114,32 +145,75 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
   // Process key for tracking
   const processKey = `${opts.projectSlug}-${opts.role}-${opts.level}-${opts.slotIndex}`;
 
+  // Pre-generate session ID (child.pid may be undefined on spawn error)
+  const newSessionId = sessionId ?? `cli-${Date.now()}-${processKey}`;
+
   // Spawn the process
   const env = {
     ...process.env,
     ...(config.env ?? {}),
   };
 
-  const child = spawn(config.command, args, {
-    cwd: config.workdirFlag ? undefined : resolvedRepo,
-    env,
-    stdio: ["ignore", "pipe", "pipe"],
-    detached: false,
-  });
+  let child;
+  try {
+    child = spawn(config.command, args, {
+      cwd: config.workdirFlag ? undefined : resolvedRepo,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: false,
+    });
+  } catch (err) {
+    // Synchronous spawn failure (e.g. invalid command)
+    auditLog(opts.workspaceDir, "cli_agent_spawn_error", {
+      project: opts.projectName, issue: opts.issueId, role: opts.role,
+      command: config.command, error: (err as Error).message,
+    }).catch(() => {});
+    // Return session ID but don't track — completion will handle cleanup
+    handleCliAgentExit({
+      ...opts,
+      exitCode: 1, signal: null,
+      stdout: "", stderr: (err as Error).message,
+      sessionId: newSessionId,
+    }).catch(() => {});
+    return { sessionId: newSessionId };
+  }
 
   // Track the process
-  const newSessionId = sessionId ?? `cli-${child.pid}-${Date.now()}`;
   activeProcesses.set(processKey, {
     pid: child.pid!,
     startTime: new Date().toISOString(),
     issueId: opts.issueId,
+    processKey,
   });
 
-  // Collect output for audit
+  // Collect output for audit (with size cap to prevent memory issues)
+  const maxBytes = config.maxOutputBytes ?? 1_048_576;
   let stdout = "";
   let stderr = "";
-  child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
-  child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
+  child.stdout?.on("data", (chunk: Buffer) => {
+    if (stdoutBytes < maxBytes) { stdout += chunk.toString(); stdoutBytes += chunk.length; }
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    if (stderrBytes < maxBytes) { stderr += chunk.toString(); stderrBytes += chunk.length; }
+  });
+
+  // Handle spawn errors (e.g. command not found, ENOENT, permission denied)
+  child.on("error", (err) => {
+    activeProcesses.delete(processKey);
+    handleCliAgentExit({
+      ...opts,
+      exitCode: 1, signal: null,
+      stdout, stderr: stderr + `\nSpawn error: ${err.message}`,
+      sessionId: newSessionId,
+    }).catch((exitErr) => {
+      auditLog(opts.workspaceDir, "cli_agent_error", {
+        project: opts.projectName, issue: opts.issueId, role: opts.role,
+        error: (exitErr as Error).message,
+      }).catch(() => {});
+    });
+  });
 
   // Handle completion on exit
   child.on("exit", (code, signal) => {
@@ -181,6 +255,16 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
 // Completion handling
 // ---------------------------------------------------------------------------
 
+/**
+ * Resolve the completion result based on exit code and role.
+ * Exit 0 → role-appropriate success result.
+ * Non-zero → "blocked" (valid for all roles).
+ */
+function resolveCompletionResult(role: string, exitCode: number | null): string {
+  if (exitCode !== 0) return "blocked";
+  return ROLE_SUCCESS_RESULT[role] ?? "done";
+}
+
 async function handleCliAgentExit(opts: CliDispatchOpts & {
   exitCode: number | null;
   signal: string | null;
@@ -191,24 +275,50 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
   const { workspaceDir, projectSlug, projectName, issueId, role, level, slotIndex,
     exitCode, signal, stdout, stderr, sessionId } = opts;
 
-  // Save output for debugging
+  // Save output for debugging (truncate to avoid unbounded disk writes)
   try {
     const logDir = join(workspaceDir, DATA_DIR, "cli-agent-logs");
     await mkdir(logDir, { recursive: true });
+    const maxLogSize = 512_000; // 500KB per log file
+    const truncatedStdout = stdout.length > maxLogSize ? stdout.slice(0, maxLogSize) + "\n[truncated]" : stdout;
+    const truncatedStderr = stderr.length > maxLogSize ? stderr.slice(0, maxLogSize) + "\n[truncated]" : stderr;
     await writeFile(
       join(logDir, `${projectSlug}-${issueId}-${role}-${Date.now()}.log`),
-      `Exit code: ${exitCode}\nSignal: ${signal}\nSession: ${sessionId}\n\n--- STDOUT ---\n${stdout}\n\n--- STDERR ---\n${stderr}`,
+      `Exit code: ${exitCode}\nSignal: ${signal}\nSession: ${sessionId}\n\n--- STDOUT ---\n${truncatedStdout}\n\n--- STDERR ---\n${truncatedStderr}`,
     );
   } catch { /* best-effort */ }
 
-  // Determine result from exit code
-  const result = exitCode === 0 ? "done" : "blocked";
+  // Determine result based on exit code and role
+  const result = resolveCompletionResult(role, exitCode);
   const summary = exitCode === 0
-    ? `CLI agent completed successfully`
+    ? `CLI agent completed successfully (${result})`
     : `CLI agent exited with code ${exitCode}${signal ? ` (signal: ${signal})` : ""}`;
 
+  // Verify the current slot still belongs to this issue before completing.
+  // This prevents a race where an old process clears a newer worker's state.
+  try {
+    const { loadProjectBySlug, getProject, getRoleWorker } = await import("../projects/index.js");
+    const { readProjects } = await import("../projects/index.js");
+    const data = await readProjects(workspaceDir);
+    const project = data.projects[projectSlug];
+    if (project) {
+      const roleWorker = getRoleWorker(project, role);
+      const slot = roleWorker.levels[level]?.[slotIndex];
+      if (slot && slot.issueId && String(slot.issueId) !== String(issueId)) {
+        // Slot has been reassigned to a different issue — don't touch it
+        await auditLog(workspaceDir, "cli_agent_stale_exit", {
+          project: projectName, issue: issueId, role,
+          currentSlotIssue: slot.issueId,
+          message: "Slot reassigned — skipping completion for stale process",
+        });
+        return;
+      }
+    }
+  } catch {
+    // If we can't read state, proceed with completion (fail-open for deactivation)
+  }
+
   // Execute completion via the standard pipeline.
-  // We resolve the provider and project data, then call executeCompletion directly.
   try {
     const { loadProjectBySlug } = await import("../projects/index.js");
     const { createProvider } = await import("../providers/index.js");
@@ -240,7 +350,11 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
   } catch (err) {
     // If completion pipeline fails, at least deactivate the worker slot
     try {
-      await deactivateWorker(workspaceDir, projectSlug, role, slotIndex);
+      await deactivateWorker(workspaceDir, projectSlug, role, {
+        level,
+        slotIndex,
+        issueId: String(issueId),
+      });
     } catch { /* best-effort */ }
     await auditLog(workspaceDir, "cli_agent_completion_error", {
       project: projectName, issue: issueId, role, result,
