@@ -89,7 +89,7 @@ export function registerHeartbeatService(api: OpenClawPluginApi, pluginCtx: Plug
       }
     },
 
-    stop: async (svcCtx) => {
+    stop: async (svcCtx: ServiceContext) => {
       if (startupTimeoutId) {
         clearTimeout(startupTimeoutId);
         startupTimeoutId = null;
