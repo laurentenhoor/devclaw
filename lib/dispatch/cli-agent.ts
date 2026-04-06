@@ -136,7 +136,10 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
   const args = [...config.baseArgs];
 
   if (config.modelFlag && model) {
-    args.push(config.modelFlag, model);
+    // Strip provider prefix (e.g. "anthropic/claude-sonnet-4-6" → "claude-sonnet-4-6")
+    // CLI agents use model names directly, not OpenClaw provider-prefixed IDs.
+    const cliModel = model.includes("/") ? model.split("/").slice(1).join("/") : model;
+    args.push(config.modelFlag, cliModel);
   }
 
   if (resumeSessionId && config.resumeFlag) {
