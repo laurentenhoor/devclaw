@@ -7,9 +7,10 @@
  *
  * Designed to be CLI-agnostic: the command, args, and flags are all configurable.
  */
-import { spawn, type ChildProcess } from "node:child_process";
-import { writeFile, mkdir } from "node:fs/promises";
+import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { writeFile, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { existsSync } from "node:fs";
 import { log as auditLog } from "../audit.js";
 import { executeCompletion } from "../services/pipeline.js";
 import { deactivateWorker, resolveRepoPath } from "../projects/index.js";
@@ -77,6 +78,8 @@ export type CliDispatchOpts = {
   taskMessage: string;
   roleInstructions: string;
   repoPath: string;
+  /** Base branch for worktree creation (e.g. "develop", "main"). */
+  baseBranch: string;
   /** Pre-generated tracking ID for this dispatch. Used for slot state, process tracking, and audit. */
   trackingSessionId: string;
   /** CLI resume session ID to pass via --resume flag. Null for fresh dispatches. */
@@ -128,6 +131,63 @@ export function isCliAgentActive(projectSlug: string, role: string, level: strin
 }
 
 // ---------------------------------------------------------------------------
+// Worktree management
+// ---------------------------------------------------------------------------
+
+/**
+ * Create an isolated git worktree for a worker. Each worker gets its own
+ * checkout so multiple workers can operate on the same repo in parallel.
+ * Returns the worktree path, or null if creation fails.
+ */
+function createWorktree(repoPath: string, baseBranch: string, worktreeName: string, workspaceDir: string, projectName: string, issueId: number): string | null {
+  const resolvedRepo = resolveRepoPath(repoPath);
+  // Sanitize worktree name — remove path separators and special characters
+  const safeName = worktreeName.replace(/[^a-zA-Z0-9_-]/g, "-");
+  const worktreeDir = join(resolvedRepo, "..", `${safeName}-worktree`);
+
+  try {
+    // Clean up stale worktree if it exists
+    if (existsSync(worktreeDir)) {
+      try {
+        execFileSync("git", ["worktree", "remove", "--force", "--", worktreeDir], { cwd: resolvedRepo, timeout: 10_000 });
+      } catch {
+        // Not a registered worktree — remove the directory directly
+        try { execFileSync("rm", ["-rf", worktreeDir], { timeout: 10_000 }); } catch { /* ignore */ }
+      }
+    }
+
+    // Fetch latest base branch
+    execFileSync("git", ["fetch", "origin", "--", baseBranch], { cwd: resolvedRepo, timeout: 30_000 });
+
+    // Create worktree from base branch
+    execFileSync("git", ["worktree", "add", worktreeDir, `origin/${baseBranch}`, "--detach"], { cwd: resolvedRepo, timeout: 10_000 });
+
+    return worktreeDir;
+  } catch (err) {
+    auditLog(workspaceDir, "cli_agent_worktree_failed", {
+      project: projectName, issue: issueId, worktree: worktreeDir,
+      error: (err as Error).message,
+    }).catch(() => {});
+    return null;
+  }
+}
+
+/**
+ * Remove a worktree after the worker finishes.
+ */
+async function removeWorktree(repoPath: string, worktreeDir: string): Promise<void> {
+  try {
+    const resolvedRepo = resolveRepoPath(repoPath);
+    execFileSync("git", ["worktree", "remove", "--force", "--", worktreeDir], { cwd: resolvedRepo, timeout: 10_000 });
+  } catch {
+    // Best-effort cleanup — worktree may already be gone
+    try {
+      await rm(worktreeDir, { recursive: true, force: true });
+    } catch { /* ignore */ }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
 
@@ -150,6 +210,25 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
   const { config, model, taskMessage, roleInstructions, repoPath, trackingSessionId, resumeSessionId } = opts;
   const resolvedRepo = resolveRepoPath(repoPath);
 
+  // Create an isolated worktree for this worker (developer/tester roles).
+  // Reviewers don't need a worktree — they only read the diff.
+  const needsWorktree = opts.role === "developer" || opts.role === "tester";
+  const baseBranch = opts.baseBranch ?? "develop";
+  const worktreeName = `${opts.projectSlug}-${opts.role}-${opts.level}-${opts.slotIndex}`;
+  let worktreeDir: string | null = null;
+
+  if (needsWorktree && !resumeSessionId) {
+    worktreeDir = createWorktree(repoPath, baseBranch, worktreeName, opts.workspaceDir, opts.projectName, opts.issueId);
+    if (worktreeDir) {
+      auditLog(opts.workspaceDir, "cli_agent_worktree_created", {
+        project: opts.projectName, issue: opts.issueId, worktree: worktreeDir,
+      }).catch(() => {});
+    }
+  }
+
+  // Use worktree as cwd if created, otherwise fall back to main repo
+  const workingDir = worktreeDir ?? resolvedRepo;
+
   // Build the full prompt (role instructions + task message)
   const fullPrompt = roleInstructions.trim()
     ? `${roleInstructions.trim()}\n\n---\n\n${taskMessage}`
@@ -171,7 +250,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
   }
 
   if (config.workdirFlag) {
-    args.push(config.workdirFlag, resolvedRepo);
+    args.push(config.workdirFlag, workingDir);
   }
 
   // For promptFlag backends: enforce hard size guard. The prompt goes directly
@@ -185,7 +264,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
         project: opts.projectName, issue: opts.issueId, role: opts.role,
         promptBytes, maxBytes: MAX_PROMPT_FLAG_BYTES, command: config.command,
       }).catch(() => {});
-      handleCliAgentExit({
+      handleCliAgentExit({ worktreeDir,
         ...opts,
         exitCode: 1, signal: null,
         stdout: "", stderr: msg,
@@ -206,7 +285,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
   let child: ChildProcess;
   try {
     child = spawn(config.command, args, {
-      cwd: config.workdirFlag ? undefined : resolvedRepo,
+      cwd: config.workdirFlag ? undefined : workingDir,
       env,
       stdio: ["pipe", "pipe", "pipe"],
       detached: false,
@@ -217,7 +296,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
       project: opts.projectName, issue: opts.issueId, role: opts.role,
       command: config.command, error: (err as Error).message,
     }).catch(() => {});
-    handleCliAgentExit({
+    handleCliAgentExit({ worktreeDir,
       ...opts,
       exitCode: 1, signal: null,
       stdout: "", stderr: (err as Error).message,
@@ -267,14 +346,24 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
   }
 
   // Handle spawn errors (e.g. command not found, ENOENT, permission denied)
+  // Cleanup worktree after any exit path (including stale exits)
+  async function cleanupWorktreeIfNeeded() {
+    if (worktreeDir) {
+      await removeWorktree(opts.repoPath, worktreeDir);
+      auditLog(opts.workspaceDir, "cli_agent_worktree_removed", {
+        project: opts.projectName, issue: opts.issueId, worktree: worktreeDir,
+      }).catch(() => {});
+    }
+  }
+
   child.on("error", (err) => {
     cleanupTracking();
-    handleCliAgentExit({
+    handleCliAgentExit({ worktreeDir,
       ...opts,
       exitCode: 1, signal: null,
       stdout, stderr: stderr + `\nSpawn error: ${err.message}`,
       sessionId: trackingSessionId,
-    }).catch((exitErr) => {
+    }).finally(cleanupWorktreeIfNeeded).catch((exitErr) => {
       auditLog(opts.workspaceDir, "cli_agent_error", {
         project: opts.projectName, issue: opts.issueId, role: opts.role,
         error: (exitErr as Error).message,
@@ -285,14 +374,14 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
   // Handle completion on exit
   child.on("exit", (code, signal) => {
     cleanupTracking();
-    handleCliAgentExit({
+    handleCliAgentExit({ worktreeDir,
       ...opts,
       exitCode: code,
       signal,
       stdout,
       stderr,
       sessionId: trackingSessionId,
-    }).catch((err) => {
+    }).finally(cleanupWorktreeIfNeeded).catch((err) => {
       auditLog(opts.workspaceDir, "cli_agent_error", {
         project: opts.projectName,
         issue: opts.issueId,
@@ -339,9 +428,10 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
   stdout: string;
   stderr: string;
   sessionId: string;
+  worktreeDir?: string | null;
 }): Promise<void> {
   const { workspaceDir, projectSlug, projectName, issueId, role, level, slotIndex: si,
-    exitCode, signal, stdout, stderr, sessionId } = opts;
+    exitCode, signal, stdout, stderr, sessionId, worktreeDir } = opts;
 
   // Save output for debugging (truncate to avoid unbounded disk writes)
   try {

@@ -330,7 +330,10 @@ export async function dispatchTask(
     // Generate a single tracking ID used for slot state, process tracking, and audit.
     // Separate from the resume ID which is only passed to --resume for feedback cycles.
     const cliTrackingId = `cli-${Date.now()}-${project.slug}-${role}-${level}-${slotIndex}`;
-    const cliResumeId = existingSessionKey?.startsWith("cli-") ? existingSessionKey : null;
+    // Only resume sessions with valid UUID format (Claude CLI requires UUIDs).
+    // Our tracking IDs (cli-*) are NOT valid resume IDs.
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const cliResumeId = existingSessionKey && UUID_RE.test(existingSessionKey) ? existingSessionKey : null;
 
     try {
       await recordWorkerState(workspaceDir, project.slug, role, slotIndex, {
@@ -349,6 +352,7 @@ export async function dispatchTask(
       taskMessage,
       roleInstructions,
       repoPath: project.repo,
+      baseBranch: project.baseBranch,
       trackingSessionId: cliTrackingId,
       resumeSessionId: cliResumeId,
       workspaceDir,
