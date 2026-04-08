@@ -30,6 +30,16 @@ export type CliAgentConfig = {
   modelFlag?: string;
   /** Flag to resume a session (e.g. "--resume"). Omit to disable session resume. */
   resumeFlag?: string;
+  /**
+   * Flag to pass the prompt as a CLI argument (e.g. "-p"). If omitted,
+   * prompt is sent via stdin (preferred — no argv exposure or size limits).
+   *
+   * Security: promptFlag backends expose the full prompt in the child
+   * process argv, visible to same-user process listings. Only use in
+   * trusted environments (e.g., dedicated containers). A hard size guard
+   * (MAX_PROMPT_FLAG_BYTES) rejects prompts that exceed safe argv limits.
+   */
+  promptFlag?: string;
   /** Flag to set the working directory (e.g. "--workdir"). If not set, uses cwd option. */
   workdirFlag?: string;
   /** Additional environment variables for the CLI process */
@@ -45,6 +55,13 @@ export const CLI_AGENT_DEFAULTS: CliAgentConfig = {
   resumeFlag: "--resume",
   maxOutputBytes: 1_048_576, // 1MB
 };
+
+/**
+ * Hard limit for prompts delivered via promptFlag (argv).
+ * macOS ARG_MAX is 262144 bytes (shared with env); Linux is typically 2MB+.
+ * 200KB leaves headroom for env vars and other args.
+ */
+const MAX_PROMPT_FLAG_BYTES = 200 * 1024; // 200 KiB
 
 /** Map role to the correct "success" completion result. */
 const ROLE_SUCCESS_RESULT: Record<string, string> = {
@@ -120,8 +137,14 @@ export function isCliAgentActive(projectSlug: string, role: string, level: strin
  * Fire-and-forget: the process runs in the background. On exit,
  * completion is handled automatically via executeCompletion().
  *
- * The prompt is sent via stdin to avoid OS arg-length limits and
- * leaking sensitive content in process listings.
+ * Prompt delivery depends on the backend:
+ * - stdin (default): avoids arg-length limits and keeps the prompt out of
+ *   argv and process listings.
+ * - promptFlag (e.g. "-p"): for CLIs that require the prompt as a flag arg.
+ *   The prompt is passed directly in argv — it will appear in process
+ *   listings. This is inherent to flag-based CLIs; no workaround exists.
+ *   A hard size guard (MAX_PROMPT_FLAG_BYTES) rejects oversized prompts.
+ *   Only suitable for trusted environments.
  */
 export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
   const { config, model, taskMessage, roleInstructions, repoPath, trackingSessionId, resumeSessionId } = opts;
@@ -132,7 +155,7 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     ? `${roleInstructions.trim()}\n\n---\n\n${taskMessage}`
     : taskMessage;
 
-  // Build CLI args (prompt is NOT in args — sent via stdin)
+  // Build CLI args
   const args = [...config.baseArgs];
 
   // Strip provider prefix (e.g. "anthropic/claude-sonnet-4-6" → "claude-sonnet-4-6")
@@ -151,9 +174,30 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     args.push(config.workdirFlag, resolvedRepo);
   }
 
+  // For promptFlag backends: enforce hard size guard. The prompt goes directly
+  // into argv, which is bounded by OS ARG_MAX and visible in process listings.
+  // Reject rather than truncate to avoid silent behavior changes.
+  if (config.promptFlag) {
+    const promptBytes = Buffer.byteLength(fullPrompt, "utf-8");
+    if (promptBytes > MAX_PROMPT_FLAG_BYTES) {
+      const msg = `Prompt too large for promptFlag backend (${promptBytes} bytes, max ${MAX_PROMPT_FLAG_BYTES}). Use a stdin-capable backend or reduce context.`;
+      auditLog(opts.workspaceDir, "cli_agent_prompt_too_large", {
+        project: opts.projectName, issue: opts.issueId, role: opts.role,
+        promptBytes, maxBytes: MAX_PROMPT_FLAG_BYTES, command: config.command,
+      }).catch(() => {});
+      handleCliAgentExit({
+        ...opts,
+        exitCode: 1, signal: null,
+        stdout: "", stderr: msg,
+        sessionId: trackingSessionId,
+      }).catch(() => {});
+      return { sessionId: trackingSessionId };
+    }
+    args.push(config.promptFlag, fullPrompt);
+  }
+
   const sk = slotKey(opts.projectSlug, opts.role, opts.level, opts.slotIndex);
 
-  // Spawn the process (stdin piped so we can write the prompt)
   const env = {
     ...process.env,
     ...(config.env ?? {}),
@@ -182,9 +226,11 @@ export function spawnCliAgent(opts: CliDispatchOpts): { sessionId: string } {
     return { sessionId: trackingSessionId };
   }
 
-  // Write prompt via stdin (avoids arg-length limits and process listing leaks)
-  if (child.stdin) {
+  // Write prompt via stdin for backends without promptFlag
+  if (!config.promptFlag && child.stdin) {
     child.stdin.write(fullPrompt);
+    child.stdin.end();
+  } else if (child.stdin) {
     child.stdin.end();
   }
 

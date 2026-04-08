@@ -81,6 +81,44 @@ export type DispatchResult = {
  * If setup fails, the issue stays in its queue untouched.
  * On state update failure after dispatch: logs warning (session IS running).
  */
+/** Generic defaults safe to merge into any backend (not Claude-specific). */
+const GENERIC_CLI_DEFAULTS: Partial<CliAgentConfig> = {
+  maxOutputBytes: CLI_AGENT_DEFAULTS.maxOutputBytes,
+};
+
+/**
+ * Resolve CLI backend config by provider prefix from the model ID.
+ * cli_backends entries are treated as complete configs (command and baseArgs
+ * required) — only truly generic defaults (maxOutputBytes) are merged.
+ * Falls back to single cliAgent config merged over CLI_AGENT_DEFAULTS.
+ */
+function resolveCliBackend(
+  model: string,
+  pluginConfig?: Record<string, unknown>,
+  workspaceDir?: string,
+): CliAgentConfig {
+  const provider = model.includes("/") ? model.split("/")[0] : null;
+
+  const backends = pluginConfig?.cli_backends as
+    Record<string, Partial<CliAgentConfig>> | undefined;
+  if (backends && provider && backends[provider]) {
+    const entry = { ...GENERIC_CLI_DEFAULTS, ...backends[provider] };
+    if (typeof entry.command !== "string" || !entry.command || !Array.isArray(entry.baseArgs)) {
+      auditLog(workspaceDir ?? "", "cli_backend_invalid", {
+        provider, reason: "cli_backends entry missing command or baseArgs, falling back",
+      }).catch(() => {});
+      // Fall through to cliAgent / defaults
+    } else {
+      return entry as CliAgentConfig;
+    }
+  }
+
+  return {
+    ...CLI_AGENT_DEFAULTS,
+    ...(pluginConfig?.cliAgent as Partial<CliAgentConfig> | undefined),
+  };
+}
+
 export async function dispatchTask(
   opts: DispatchOpts,
 ): Promise<DispatchResult> {
@@ -284,7 +322,7 @@ export async function dispatchTask(
   });
 
   // Step 3+4: Dispatch worker (gateway session or CLI agent)
-  const cliAgentConfig: CliAgentConfig = { ...CLI_AGENT_DEFAULTS, ...(pluginConfig?.cliAgent as Partial<CliAgentConfig> | undefined) };
+  const cliAgentConfig = resolveCliBackend(model, pluginConfig, workspaceDir);
 
   if (isCliMode) {
     // CLI agent mode: record worker state FIRST so the slot is active

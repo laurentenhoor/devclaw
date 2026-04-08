@@ -49,6 +49,43 @@
           "intervalSeconds": { "type": "number" },
           "maxPickupsPerTick": { "type": "number" }
         }
+      },
+      "dispatchMode": {
+        "type": "string",
+        "enum": ["gateway", "cli-agent"],
+        "description": "Worker dispatch mode. 'gateway' uses OpenClaw sessions, 'cli-agent' spawns CLI processes."
+      },
+      "cliAgent": {
+        "type": "object",
+        "description": "Single CLI backend config. Used when cli_backends is not set, and as a fallback when cli_backends has no matching provider entry.",
+        "properties": {
+          "command": { "type": "string" },
+          "baseArgs": { "type": "array", "items": { "type": "string" } },
+          "modelFlag": { "type": "string" },
+          "promptFlag": { "type": "string", "description": "Flag to pass prompt as CLI arg (e.g. '-p'). Exposes prompt in child process argv — only use in trusted environments. Hard size guard (200KB) rejects oversized prompts. Prefer omitting (stdin delivery) when the CLI supports it." },
+          "resumeFlag": { "type": "string" },
+          "workdirFlag": { "type": "string" },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } },
+          "maxOutputBytes": { "type": "number" }
+        }
+      },
+      "cli_backends": {
+        "type": "object",
+        "description": "Per-provider CLI backend configs. Key is the provider prefix (e.g., 'anthropic', 'github-copilot'). Takes priority over cliAgent when the model's provider prefix matches a key. Each entry must fully specify command and baseArgs — no Claude-specific defaults are inherited.",
+        "additionalProperties": {
+          "type": "object",
+          "required": ["command", "baseArgs"],
+          "properties": {
+            "command": { "type": "string" },
+            "baseArgs": { "type": "array", "items": { "type": "string" } },
+            "modelFlag": { "type": "string" },
+            "promptFlag": { "type": "string", "description": "Flag to pass prompt as CLI arg (e.g. '-p'). Exposes prompt in child process argv — only use in trusted environments. Hard size guard (200KB) rejects oversized prompts. Prefer omitting (stdin delivery) when the CLI supports it." },
+            "resumeFlag": { "type": "string" },
+            "workdirFlag": { "type": "string" },
+            "env": { "type": "object", "additionalProperties": { "type": "string" } },
+            "maxOutputBytes": { "type": "number" }
+          }
+        }
       }
     }
   }
