@@ -66,6 +66,32 @@ export function mergeConfig(
     merged.timeouts = { ...base.timeouts, ...overlay.timeouts };
   }
 
+  // Arrays replace entirely (review_pipeline, test_pipeline)
+  if (overlay.review_pipeline !== undefined) {
+    merged.review_pipeline = overlay.review_pipeline;
+  } else if (base.review_pipeline) {
+    merged.review_pipeline = base.review_pipeline;
+  }
+
+  if (overlay.test_pipeline !== undefined) {
+    merged.test_pipeline = overlay.test_pipeline;
+  } else if (base.test_pipeline) {
+    merged.test_pipeline = base.test_pipeline;
+  }
+
+  // Shallow object merge for pr_review and stop_conditions
+  if (base.pr_review || overlay.pr_review) {
+    merged.pr_review = { ...base.pr_review, ...overlay.pr_review };
+  }
+  if (base.stop_conditions || overlay.stop_conditions) {
+    merged.stop_conditions = { ...base.stop_conditions, ...overlay.stop_conditions };
+  }
+
+  // Instance
+  if (base.instance || overlay.instance) {
+    merged.instance = { ...base.instance, ...overlay.instance };
+  }
+
   return merged;
 }
 

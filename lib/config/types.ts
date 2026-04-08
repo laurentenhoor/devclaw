@@ -47,6 +47,28 @@ export type InstanceConfig = {
 };
 
 /**
+ * A single entry in the review pipeline — one reviewer with its own model and focus.
+ */
+export type ReviewPipelineEntry = {
+  name: string;
+  model: string;
+  focus: string;
+  max_rounds?: number;
+};
+
+/**
+ * Stop conditions for the pipeline.
+ */
+export type StopConditions = {
+  validation_fix_loops?: number;
+  self_review_fix_loops?: number;
+  max_review_rounds_per_reviewer?: number;
+  max_total_review_rounds?: number;
+  max_pr_review_rounds?: number;
+  on_churn?: "escalate" | "stop";
+};
+
+/**
  * The full workflow.yaml shape.
  * All fields optional — missing fields inherit from the layer below.
  */
@@ -55,6 +77,10 @@ export type DevClawConfig = {
   workflow?: Partial<WorkflowConfig>;
   timeouts?: TimeoutConfig;
   instance?: InstanceConfig;
+  review_pipeline?: ReviewPipelineEntry[];
+  test_pipeline?: Array<{ name: string; type: string; model: string; enabled?: boolean }>;
+  pr_review?: { copilot?: boolean; max_rounds?: number; auto_merge?: boolean };
+  stop_conditions?: StopConditions;
 };
 
 /**
@@ -82,6 +108,10 @@ export type ResolvedConfig = {
   timeouts: ResolvedTimeouts;
   /** Instance name override from config. Undefined = use auto-generated from instance.json. */
   instanceName?: string;
+  /** Ordered list of reviewer workers to dispatch after developer completes. */
+  reviewPipeline: ReviewPipelineEntry[];
+  /** Stop conditions for review/test loops. */
+  stopConditions: Required<StopConditions>;
 };
 
 /**

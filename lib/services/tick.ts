@@ -20,6 +20,7 @@ import {
   getActiveLabel,
   type WorkflowConfig,
   type Role,
+  STEP_ROUTING_COLOR,
 } from "../workflow/index.js";
 import { detectRoleLevelFromLabels, detectStepRouting, findNextIssueForRole } from "./queue-scan.js";
 
@@ -158,6 +159,37 @@ export async function projectTick(opts: {
       }
     }
 
+    // Review pipeline: if review_pipeline is configured and this is a reviewer,
+    // determine which pipeline step we're on and override the model accordingly.
+    let reviewPipelineOverride: { model: string; focus: string; name: string } | null = null;
+    if (role === "reviewer" && resolvedConfig.reviewPipeline.length > 0) {
+      // Determine current pipeline step from issue labels (review-step:N)
+      const stepLabels = issue.labels.filter((l: string) => l.startsWith("review-step:"));
+      const validSteps = stepLabels
+        .map((label: string) => Number.parseInt(label.split(":")[1] ?? "", 10))
+        .filter((step: number) => Number.isInteger(step) && step >= 0);
+      const stepIndex = validSteps.length > 0 ? Math.max(...validSteps) : 0;
+      const entry = resolvedConfig.reviewPipeline[stepIndex];
+
+      if (!entry) {
+        // All pipeline reviewers done — transition to review:human for PR/human review
+        try {
+          await provider.removeLabels(issue.iid, ["review:agent"]);
+          await provider.ensureLabel("review:human", STEP_ROUTING_COLOR);
+          await provider.addLabel(issue.iid, "review:human");
+          if (stepLabels.length > 0) await provider.removeLabels(issue.iid, stepLabels);
+        } catch { /* best-effort */ }
+        skipped.push({ role, reason: "All pipeline reviewers done — transitioning to review:human" });
+        continue;
+      }
+
+      reviewPipelineOverride = {
+        model: entry.model,
+        focus: entry.focus,
+        name: entry.name,
+      };
+    }
+
     // Level selection: label → heuristic (must happen before free slot check)
     const selectedLevel = resolveLevelForIssue(issue, role);
 
@@ -189,6 +221,11 @@ export async function projectTick(opts: {
           slotIndex: freeSlot,
           instanceName,
           runCommand: runCommand!,
+          ...(reviewPipelineOverride ? {
+            modelOverride: reviewPipelineOverride.model,
+            reviewerName: reviewPipelineOverride.name,
+            reviewerFocus: reviewPipelineOverride.focus,
+          } : {}),
         });
         pickups.push({
           project: project.name, projectSlug, issueId: issue.iid, issueTitle: issue.title, issueUrl: issue.web_url,

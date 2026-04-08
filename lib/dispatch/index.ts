@@ -57,6 +57,12 @@ export type DispatchOpts = {
   instanceName?: string;
   /** Injected runCommand for dependency injection. */
   runCommand: RunCommand;
+  /** Override model for this dispatch (e.g., from review_pipeline entry). */
+  modelOverride?: string;
+  /** Reviewer name from review_pipeline (injected as {reviewer_name}). */
+  reviewerName?: string;
+  /** Reviewer focus from review_pipeline (injected as {focus_areas}). */
+  reviewerFocus?: string;
 };
 
 export type DispatchResult = {
@@ -135,7 +141,7 @@ export async function dispatchTask(
   const resolvedConfig = await loadConfig(workspaceDir, project.name);
   const resolvedRole = resolvedConfig.roles[role];
   const { timeouts } = resolvedConfig;
-  const model = resolveModel(role, level, resolvedRole);
+  const model = opts.modelOverride ?? resolveModel(role, level, resolvedRole);
   const roleWorker = getRoleWorker(project, role);
   const slot = roleWorker.levels[level]?.[slotIndex] ?? emptySlot();
   let existingSessionKey = slot.sessionKey;
@@ -221,7 +227,15 @@ export async function dispatchTask(
       });
 
   // Load role-specific instructions to inject into the worker's system prompt
-  const roleInstructions = await loadRoleInstructions(workspaceDir, project.name, role);
+  let roleInstructions = await loadRoleInstructions(workspaceDir, project.name, role);
+
+  // Inject review pipeline variables into reviewer prompt
+  if (opts.reviewerName) {
+    roleInstructions = roleInstructions.replace(/\{reviewer_name\}/g, () => opts.reviewerName!);
+  }
+  if (opts.reviewerFocus) {
+    roleInstructions = roleInstructions.replace(/\{focus_areas\}/g, () => opts.reviewerFocus!);
+  }
 
   // ── Commitment point — transition label (issue leaves queue) ────────
   await provider.transitionLabel(issueId, fromLabel, toLabel);

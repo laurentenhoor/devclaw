@@ -198,9 +198,22 @@ function resolve(config: DevClawConfig): ResolvedConfig {
     stallTimeoutMinutes: config.timeouts?.stallTimeoutMinutes ?? 15,
   };
 
+  const reviewPipeline = config.review_pipeline ?? [];
+
+  const stopConditions = {
+    validation_fix_loops: config.stop_conditions?.validation_fix_loops ?? 3,
+    self_review_fix_loops: config.stop_conditions?.self_review_fix_loops ?? 2,
+    max_review_rounds_per_reviewer: config.stop_conditions?.max_review_rounds_per_reviewer ?? 3,
+    max_total_review_rounds: config.stop_conditions?.max_total_review_rounds ?? 10,
+    max_pr_review_rounds: config.stop_conditions?.max_pr_review_rounds ?? 10,
+    on_churn: config.stop_conditions?.on_churn ?? "escalate" as const,
+  };
+
   return {
     roles, workflow, timeouts,
     instanceName: config.instance?.name,
+    reviewPipeline,
+    stopConditions,
   };
 }
 

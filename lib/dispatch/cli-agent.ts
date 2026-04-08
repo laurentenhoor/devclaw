@@ -14,6 +14,7 @@ import { existsSync } from "node:fs";
 import { log as auditLog } from "../audit.js";
 import { executeCompletion } from "../services/pipeline.js";
 import { deactivateWorker, resolveRepoPath } from "../projects/index.js";
+import { STEP_ROUTING_COLOR } from "../workflow/labels.js";
 import type { RunCommand } from "../context.js";
 import { loadWorkflow } from "../workflow/index.js";
 import { DATA_DIR } from "../setup/migrate-layout.js";
@@ -480,10 +481,16 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
     // If we can't read state, proceed with completion (fail-open for deactivation)
   }
 
-  // Execute completion via the standard pipeline.
+  // Track whether we entered the pipeline path and whether it successfully re-queued.
+  // Declared outside try so the catch block can read them.
+  let pipelinePathEntered = false;
+  let pipelineRequeued = false;
+
+  // Execute completion — with review pipeline interception.
   try {
     const { loadProjectBySlug } = await import("../projects/index.js");
     const { createProvider } = await import("../providers/index.js");
+    const { loadConfig } = await import("../config/index.js");
     const project = await loadProjectBySlug(workspaceDir, projectSlug);
     const { provider } = await createProvider({
       repo: project.repo,
@@ -491,36 +498,124 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
       runCommand: opts.runCommand,
     });
     const workflow = await loadWorkflow(workspaceDir, projectName);
+    const resolvedConfig = await loadConfig(workspaceDir, projectName);
+    const hasPipeline = resolvedConfig.reviewPipeline.length > 0;
 
-    await executeCompletion({
-      workspaceDir,
-      projectSlug,
-      role,
-      result,
-      issueId,
-      summary,
-      provider,
-      repoPath: resolveRepoPath(project.repo),
-      projectName,
-      channels: opts.channels,
-      pluginConfig: opts.pluginConfig,
-      level,
-      slotIndex: si,
-      workflow,
-      runCommand: opts.runCommand,
-    });
-  } catch (err) {
-    // If completion pipeline fails, at least deactivate the worker slot
-    try {
+    // Review pipeline interception: if a reviewer approved and there's a
+    // pipeline, DON'T run executeCompletion (which would merge the PR and
+    // transition to To Test). Instead, handle the step advancement ourselves.
+    if (role === "reviewer" && result === "approve" && hasPipeline) {
+      pipelinePathEntered = true;
+      const issue = await provider.getIssue(issueId);
+      const stepLabels = issue.labels.filter((l: string) => l.startsWith("review-step:"));
+      const validSteps = stepLabels
+        .map((label: string) => Number.parseInt(label.split(":")[1] ?? "", 10))
+        .filter((step: number) => Number.isInteger(step) && step >= 0);
+      const currentStep = validSteps.length > 0 ? Math.max(...validSteps) : 0;
+      const nextStep = currentStep + 1;
+
+      // Remove all existing step labels so advancement is deterministic
+      if (stepLabels.length > 0) {
+        await provider.removeLabels(issueId, stepLabels);
+      }
+
+      if (nextStep < resolvedConfig.reviewPipeline.length) {
+        // More reviewers — add next step label, move back to To Review queue
+        const nextLabel = `review-step:${nextStep}`;
+        await provider.ensureLabel(nextLabel, STEP_ROUTING_COLOR);
+        await provider.addLabel(issueId, nextLabel);
+
+        // Transition active reviewer label → To Review (back to queue for next reviewer)
+        const { getActiveLabel, getRevertLabel } = await import("../workflow/index.js");
+        const activeLabel = getActiveLabel(workflow, "reviewer");
+        const queueLabel = getRevertLabel(workflow, "reviewer");
+        await provider.transitionLabel(issueId, activeLabel, queueLabel);
+        pipelineRequeued = true;
+
+        await auditLog(workspaceDir, "review_pipeline_step", {
+          project: projectName, issue: issueId,
+          from: currentStep, to: nextStep,
+          nextReviewer: resolvedConfig.reviewPipeline[nextStep]?.name,
+        });
+      } else {
+        // All pipeline reviewers done — transition to review:human for PR/human review.
+        await provider.removeLabels(issueId, ["review:agent"]);
+        await provider.ensureLabel("review:human", STEP_ROUTING_COLOR);
+        await provider.addLabel(issueId, "review:human");
+
+        const { getActiveLabel, getRevertLabel } = await import("../workflow/index.js");
+        const activeLabel = getActiveLabel(workflow, "reviewer");
+        const queueLabel = getRevertLabel(workflow, "reviewer");
+        await provider.transitionLabel(issueId, activeLabel, queueLabel);
+        pipelineRequeued = true;
+
+        await auditLog(workspaceDir, "review_pipeline_complete", {
+          project: projectName, issue: issueId,
+          totalSteps: resolvedConfig.reviewPipeline.length,
+        });
+      }
+
+      // Deactivate worker slot LAST — after issue is safely back in queue.
+      // If deactivation fails, the slot stays active but the issue is re-queued,
+      // which is recoverable by the health check.
       await deactivateWorker(workspaceDir, projectSlug, role, {
+        level, slotIndex: si, issueId: String(issueId),
+      });
+    } else {
+      // Standard completion path (non-pipeline or non-reviewer-approve)
+      await executeCompletion({
+        workspaceDir,
+        projectSlug,
+        role,
+        result,
+        issueId,
+        summary,
+        provider,
+        repoPath: resolveRepoPath(project.repo),
+        projectName,
+        channels: opts.channels,
+        pluginConfig: opts.pluginConfig,
         level,
         slotIndex: si,
-        issueId: String(issueId),
+        workflow,
+        runCommand: opts.runCommand,
       });
-    } catch { /* best-effort */ }
+
+      // Review pipeline initialization: when developer completes and pipeline exists,
+      // add review-step:0 to seed the pipeline.
+      if (role === "developer" && result === "done" && hasPipeline) {
+        try {
+          await provider.ensureLabel("review-step:0", STEP_ROUTING_COLOR);
+          await provider.addLabel(issueId, "review-step:0");
+          await auditLog(workspaceDir, "review_pipeline_init", {
+            project: projectName, issue: issueId,
+            totalSteps: resolvedConfig.reviewPipeline.length,
+            firstReviewer: resolvedConfig.reviewPipeline[0]?.name,
+          });
+        } catch { /* best-effort */ }
+      }
+    }
+  } catch (err) {
+    // Only deactivate if the issue was safely re-queued (or this isn't a pipeline path).
+    // If the pipeline path failed before re-queueing, leave the slot active so the
+    // health check can detect the stuck Reviewing state and recover it.
+    // Skip deactivation ONLY when the pipeline path was entered but failed before re-queue.
+    // This keeps the slot active so health checks can recover the stuck issue.
+    // All other cases (non-pipeline, successful re-queue, standard path): deactivate.
+    const skipDeactivation = pipelinePathEntered && !pipelineRequeued;
+    if (!skipDeactivation) {
+      try {
+        await deactivateWorker(workspaceDir, projectSlug, role, {
+          level,
+          slotIndex: si,
+          issueId: String(issueId),
+        });
+      } catch { /* best-effort */ }
+    }
     await auditLog(workspaceDir, "cli_agent_completion_error", {
       project: projectName, issue: issueId, role, result,
       error: (err as Error).message,
+      pipelineRequeued,
     }).catch(() => {});
   }
 
