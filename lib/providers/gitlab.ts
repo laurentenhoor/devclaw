@@ -428,6 +428,16 @@ export class GitLabProvider implements IssueProvider {
     } catch { /* best-effort */ }
   }
 
+  async addPrComment(prNumber: number, body: string): Promise<void> {
+    try {
+      await this.glab([
+        "api", `projects/:id/merge_requests/${prNumber}/notes`,
+        "--method", "POST",
+        "--field", `body=${body}`,
+      ]);
+    } catch { /* best-effort */ }
+  }
+
   async prHasReaction(issueId: number, emoji: string): Promise<boolean> {
     try {
       const mrs = await this.getRelatedMRs(issueId);

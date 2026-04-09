@@ -105,8 +105,16 @@ export async function reviewPass(opts: {
               prUrl: status.url,
             });
             onFeedback?.(issue.iid, "changes_requested", status.url, issue.title, issue.web_url);
-            // React to each review comment with 🤖 to acknowledge processing (best-effort)
-            reactToFeedbackComments(provider, issue.iid).catch(() => {});
+            // Post a reply acknowledging the feedback was actioned.
+            // This establishes the "latest reply" timestamp — only feedback
+            // comments newer than this will be considered unactioned.
+            const feedbackPrNum = status.url?.match(/\/(\d+)$/)?.[1];
+            if (feedbackPrNum) {
+              provider.addPrComment(
+                Number(feedbackPrNum),
+                "Feedback received — dispatching developer to address changes.",
+              ).catch(() => {});
+            }
             transitions++;
             continue;
           }
@@ -261,29 +269,3 @@ export async function reviewPass(opts: {
   return transitions;
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/** Reaction emoji used to acknowledge PR feedback has been noticed. */
-const FEEDBACK_REACTION_EMOJI = "eyes";
-
-/**
- * Add a 🤖 reaction to all PR review comments on the issue's PR.
- * Best-effort: errors are swallowed by the caller (.catch(() => {})).
- */
-async function reactToFeedbackComments(
-  provider: IssueProvider,
-  issueId: number,
-): Promise<void> {
-  const comments = await provider.getPrReviewComments(issueId);
-  for (const comment of comments) {
-    // Reviews (APPROVED, CHANGES_REQUESTED, COMMENTED) use a different reaction API
-    // than issue/inline comments. Route accordingly.
-    if (comment.state === "APPROVED" || comment.state === "CHANGES_REQUESTED" || comment.state === "COMMENTED") {
-      await provider.reactToPrReview(issueId, comment.id, FEEDBACK_REACTION_EMOJI);
-    } else {
-      await provider.reactToPrComment(issueId, comment.id, FEEDBACK_REACTION_EMOJI);
-    }
-  }
-}

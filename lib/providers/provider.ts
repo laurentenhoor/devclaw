@@ -127,6 +127,11 @@ export interface IssueProvider {
    */
   reactToPr(issueId: number, emoji: string): Promise<void>;
   /**
+   * Post a comment on a PR/MR. Used to leave replies on the PR timeline —
+   * e.g., "Pipeline review complete" or "Fixed — see commit abc123".
+   */
+  addPrComment(prNumber: number, body: string): Promise<void>;
+  /**
    * Check if the PR/MR linked to an issue has a specific emoji reaction.
    * Returns false on error (best-effort).
    */

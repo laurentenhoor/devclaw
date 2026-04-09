@@ -39,11 +39,22 @@ export class GitHubProvider implements IssueProvider {
   private repoPath: string;
   private workflow: WorkflowConfig;
   private runCommand: RunCommand;
+  /** Cached authenticated username (avoids repeated `gh api user` calls). */
+  private _cachedUsername: string | null = null;
 
   constructor(opts: { repoPath: string; runCommand: RunCommand; workflow?: WorkflowConfig }) {
     this.repoPath = opts.repoPath;
     this.runCommand = opts.runCommand;
     this.workflow = opts.workflow ?? DEFAULT_WORKFLOW;
+  }
+
+  /** Get the authenticated GitHub username, cached after first call. */
+  private async getAuthenticatedUser(): Promise<string> {
+    if (!this._cachedUsername) {
+      const raw = await this.gh(["api", "user", "--jq", ".login"]);
+      this._cachedUsername = raw.trim();
+    }
+    return this._cachedUsername;
   }
 
   private async gh(args: string[]): Promise<string> {
@@ -375,33 +386,54 @@ export class GitHubProvider implements IssueProvider {
       const raw = await this.gh(["api", `repos/:owner/:repo/pulls/${prNumber}/reviews`]);
       const reviews = JSON.parse(raw) as Array<{
         id: number; user: { login: string }; body: string; state: string;
+        submitted_at: string;
       }>;
 
-      // Filter to COMMENTED reviews with non-empty body from non-bot users
+      // Filter to COMMENTED reviews with non-empty body from non-bot and non-self users.
+      // Self-reviews include pipeline reviewer comments (same GitHub token) — these are
+      // handled by the pipeline, not the heartbeat.
+      const currentUser = await this.getAuthenticatedUser();
       const commentedReviews = reviews.filter(
         (r) => r.state === "COMMENTED" && r.body?.trim().length > 0 &&
-          !r.user.login.endsWith("[bot]"),
+          !r.user.login.endsWith("[bot]") &&
+          r.user.login !== currentUser,
       );
 
       if (commentedReviews.length === 0) return false;
 
-      // Check if any are unacknowledged (no 👀 reaction)
-      for (const review of commentedReviews) {
-        try {
-          const reactionsRaw = await this.gh([
-            "api", `repos/:owner/:repo/pulls/${prNumber}/reviews/${review.id}/reactions`,
-          ]);
-          const reactions = JSON.parse(reactionsRaw) as Array<{ content: string }>;
-          const hasEyes = reactions.some((r) => r.content === "eyes");
-          if (!hasEyes) return true; // Found unacknowledged review
-        } catch {
-          // Can't check reactions — treat as unacknowledged to be safe
-          return true;
-        }
+      // A review is "actioned" if someone replied after it was submitted.
+      // Check if any review was submitted after the latest reply on the PR.
+      const latestReply = await this.getLatestReplyTimestamp(prNumber);
+      if (latestReply) {
+        return commentedReviews.some(
+          (r) => new Date(r.submitted_at) > latestReply,
+        );
       }
 
-      return false;
+      // No replies at all — all reviews are unacknowledged
+      return true;
     } catch { return false; }
+  }
+
+  /**
+   * Get the timestamp of the most recent comment on the PR from the
+   * authenticated user (the DevClaw worker account). Comments from this
+   * user represent replies to review feedback — just like a developer
+   * responding to code review on the PR timeline.
+   */
+  private async getLatestReplyTimestamp(prNumber: number): Promise<Date | null> {
+    try {
+      const currentUser = await this.getAuthenticatedUser();
+      const raw = await this.gh(["api", `repos/:owner/:repo/issues/${prNumber}/comments`]);
+      const comments = JSON.parse(raw) as Array<{
+        user: { login: string }; created_at: string;
+      }>;
+      const myComments = comments
+        .filter((c) => c.user.login === currentUser)
+        .map((c) => new Date(c.created_at));
+      if (myComments.length === 0) return null;
+      return new Date(Math.max(...myComments.map((d) => d.getTime())));
+    } catch { return null; }
   }
 
   /**
@@ -412,10 +444,34 @@ export class GitHubProvider implements IssueProvider {
   private async hasConversationComments(prNumber: number): Promise<boolean> {
     try {
       const raw = await this.gh(["api", `repos/:owner/:repo/issues/${prNumber}/comments`]);
-      const comments = JSON.parse(raw) as Array<{ user: { login: string }; body: string; reactions: { eyes: number } }>;
-      return comments.some(
-        (c) => !c.user.login.endsWith("[bot]") && c.body.trim().length > 0 && !(c.reactions?.eyes > 0),
+      const comments = JSON.parse(raw) as Array<{
+        user: { login: string }; body: string; created_at: string;
+      }>;
+
+      // Get the authenticated user (DevClaw worker) to separate "our" replies from feedback
+      const currentUser = await this.getAuthenticatedUser();
+
+      // Feedback = non-bot, non-self comments with content
+      const feedbackComments = comments.filter(
+        (c) => !c.user.login.endsWith("[bot]") &&
+          c.user.login !== currentUser &&
+          c.body.trim().length > 0,
       );
+      if (feedbackComments.length === 0) return false;
+
+      // Check if any feedback arrived after our latest reply
+      const myComments = comments
+        .filter((c) => c.user.login === currentUser)
+        .map((c) => new Date(c.created_at));
+      if (myComments.length > 0) {
+        const latestReply = new Date(Math.max(...myComments.map((d) => d.getTime())));
+        return feedbackComments.some(
+          (c) => new Date(c.created_at) > latestReply,
+        );
+      }
+
+      // No replies from us — all feedback is unactioned
+      return true;
     } catch { return false; }
   }
 
@@ -552,6 +608,16 @@ export class GitHubProvider implements IssueProvider {
         "api", `repos/:owner/:repo/issues/${prs[0].number}/reactions`,
         "--method", "POST",
         "--field", `content=${emoji}`,
+      ]);
+    } catch { /* best-effort */ }
+  }
+
+  async addPrComment(prNumber: number, body: string): Promise<void> {
+    try {
+      await this.gh([
+        "api", `repos/:owner/:repo/issues/${prNumber}/comments`,
+        "--method", "POST",
+        "--field", `body=${body}`,
       ]);
     } catch { /* best-effort */ }
   }

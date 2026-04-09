@@ -54,6 +54,19 @@ export function registerHeartbeatService(api: OpenClawPluginApi, pluginCtx: Plug
     start: async (svcCtx: ServiceContext & { abortSignal?: AbortSignal }) => {
       const { intervalSeconds } = HEARTBEAT_DEFAULTS;
 
+      // Clear stale worker slots from a previous run. CLI agent processes
+      // don't survive container restarts, so any active slots are orphaned.
+      try {
+        const { clearAllActiveSlots } = await import("../../projects/index.js");
+        const workspaceDir = pluginCtx.config?.get?.("agents.defaults.workspace") as string | undefined;
+        if (workspaceDir) {
+          const cleared = await clearAllActiveSlots(workspaceDir);
+          if (cleared > 0) {
+            svcCtx.logger?.info?.(`[heartbeat] cleared ${cleared} stale worker slot(s) from previous run`);
+          }
+        }
+      } catch { /* best-effort — don't block startup */ }
+
       // Config + agent discovery happen per-tick so the heartbeat automatically
       // picks up projects onboarded after the gateway starts — no restart needed.
       intervalId = setInterval(

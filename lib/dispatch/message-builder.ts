@@ -39,8 +39,14 @@ export function buildTaskMessage(opts: {
 
   const isFeedbackCycle = !!opts.prFeedback;
 
+  // Extract external ticket ID (e.g. MYOSH-12623) from the issue title.
+  // Pattern: uppercase letters + dash + digits at the start of the title.
+  const ticketMatch = issueTitle.match(/^([A-Z]+-\d+)/);
+  const ticketId = ticketMatch ? ticketMatch[1] : null;
+
   const parts = [
     `${role.toUpperCase()} task for project "${projectName}" — Issue #${issueId}`,
+    ticketId ? `Ticket: ${ticketId}` : "",
     ``,
     issueTitle,
     issueDescription ? `\n${issueDescription}` : "",

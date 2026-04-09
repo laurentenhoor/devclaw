@@ -423,6 +423,42 @@ function resolveCompletionResult(role: string, exitCode: number | null): string 
   return ROLE_SUCCESS_RESULT[role] ?? "done";
 }
 
+/**
+ * Map a reviewer's textual verdict to a DevClaw completion result.
+ * Reviewer prompts output "Verdict: approve|request_changes|blocked".
+ * DevClaw's workflow uses "approve", "reject", "blocked".
+ */
+const VERDICT_TO_RESULT: Record<string, string> = {
+  approve: "approve",
+  request_changes: "reject",
+  blocked: "blocked",
+};
+
+/**
+ * Parse the reviewer's verdict from structured CLI output.
+ *
+ * Matches any occurrence of a verdict keyword near the word "verdict":
+ *   **Verdict:** request_changes        (structured findings)
+ *   Verdict: approve                    (plain text)
+ *   with verdict **request_changes**    (narrative summary)
+ *   verdict of **approve**              (alternative phrasing)
+ *
+ * Returns the mapped DevClaw result, or null if no verdict found.
+ */
+function parseReviewerVerdict(stdout: string): string | null {
+  const verdictWords = "approve|request_changes|blocked";
+
+  // Pattern 1: "Verdict:" followed by verdict (structured findings)
+  const directMatch = stdout.match(new RegExp(`\\*?\\*?Verdict:?\\*?\\*?\\s+(${verdictWords})\\b`, "i"));
+  if (directMatch) return VERDICT_TO_RESULT[directMatch[1].toLowerCase()] ?? null;
+
+  // Pattern 2: "verdict" followed by preposition + verdict (narrative: "with verdict X", "verdict of X")
+  const narrativeMatch = stdout.match(new RegExp(`verdict\\s+(?:of\\s+|is\\s+)?\\*?\\*?(${verdictWords})\\*?\\*?`, "i"));
+  if (narrativeMatch) return VERDICT_TO_RESULT[narrativeMatch[1].toLowerCase()] ?? null;
+
+  return null;
+}
+
 async function handleCliAgentExit(opts: CliDispatchOpts & {
   exitCode: number | null;
   signal: string | null;
@@ -447,11 +483,48 @@ async function handleCliAgentExit(opts: CliDispatchOpts & {
     );
   } catch { /* best-effort */ }
 
-  // Determine result based on exit code and role
-  const result = resolveCompletionResult(role, exitCode);
+  // Determine result based on exit code and role.
+  // For reviewers, parse the structured verdict from stdout — exit code 0 only
+  // means the CLI process ran successfully, not that the review was an approval.
+  let result = resolveCompletionResult(role, exitCode);
+  if (role === "reviewer" && exitCode === 0) {
+    const parsedVerdict = parseReviewerVerdict(stdout);
+    if (parsedVerdict) {
+      result = parsedVerdict;
+      auditLog(workspaceDir, "reviewer_verdict_parsed", {
+        project: projectName, issue: issueId, parsedResult: result,
+        defaultResult: "approve",
+      }).catch(() => {});
+    }
+  }
+
+  // Timeout recovery: if a developer was killed (SIGTERM=143) but already pushed
+  // work to the remote, treat it as success — the work is published, the agent
+  // just didn't stop. Only checks the remote (local-only commits don't count).
+  if (role === "developer" && result === "blocked" && (exitCode === 143 || exitCode === 137)) {
+    const cwd = worktreeDir ?? resolveRepoPath(opts.repoPath);
+    try {
+      // Check if any branch on the remote has commits ahead of the base branch
+      // that were pushed by this worker (feature branch exists on remote).
+      const branches = execFileSync(
+        "git", ["branch", "-r", "--contains", "HEAD", "--no-contains", `origin/${opts.baseBranch}`],
+        { cwd, timeout: 5000 },
+      ).toString().trim();
+      if (branches.length > 0) {
+        result = "done";
+        auditLog(workspaceDir, "cli_agent_timeout_recovered", {
+          project: projectName, issue: issueId, role,
+          reason: "Feature branch found on remote — treating timeout as success",
+        }).catch(() => {});
+      }
+    } catch { /* can't check git state — stay blocked */ }
+  }
+
   const summary = exitCode === 0
     ? `CLI agent completed successfully (${result})`
-    : `CLI agent exited with code ${exitCode}${signal ? ` (signal: ${signal})` : ""}`;
+    : result === "done"
+      ? `CLI agent timed out but work was pushed (${result})`
+      : `CLI agent exited with code ${exitCode}${signal ? ` (signal: ${signal})` : ""}`;
 
   // Verify the current slot still belongs to this issue before completing.
   // This prevents a race where an old process clears a newer worker's state.

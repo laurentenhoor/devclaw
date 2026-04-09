@@ -176,3 +176,43 @@ export async function deactivateWorker(
     await releaseLock(workspaceDir);
   }
 }
+
+/**
+ * Clear all active worker slots across all projects and roles.
+ * Called on startup — CLI agent processes don't survive container restarts,
+ * so any active slots are guaranteed stale.
+ * Preserves sessionKey and name for potential session reuse.
+ */
+export async function clearAllActiveSlots(workspaceDir: string): Promise<number> {
+  await acquireLock(workspaceDir);
+  try {
+    const data = await readProjects(workspaceDir);
+    let cleared = 0;
+
+    for (const project of Object.values(data.projects)) {
+      for (const rw of Object.values(project.workers)) {
+        for (const slots of Object.values(rw.levels)) {
+          for (let i = 0; i < slots.length; i++) {
+            if (slots[i]!.active) {
+              slots[i] = {
+                active: false,
+                issueId: null,
+                sessionKey: slots[i]!.sessionKey,
+                startTime: null,
+                previousLabel: null,
+                name: slots[i]!.name,
+                lastIssueId: slots[i]!.issueId,
+              };
+              cleared++;
+            }
+          }
+        }
+      }
+    }
+
+    if (cleared > 0) await writeProjects(workspaceDir, data);
+    return cleared;
+  } finally {
+    await releaseLock(workspaceDir);
+  }
+}
